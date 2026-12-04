@@ -217,6 +217,116 @@ export function buildToolsPlan(messages, body, opts = {}) {
   };
 }
 
+function shrinkToolsSpecDescriptions(specBlock) {
+  return specBlock.replace(/"description"\s*:\s*"((?:[^"\\]|\\.)*)"/g, (_, inner) => {
+    if (inner.length <= 120) return `"description":"${inner}"`;
+    return `"description":"${inner.slice(0, 117).replace(/\\$/, '')}..."`;
+  });
+}
+
+export function clampSingleMessage(text, maxChars = 90000) {
+  const s = String(text ?? '');
+  if (!maxChars || s.length <= maxChars) return s;
+
+  let body = s;
+  let specBlock = '';
+  const specMatch = body.match(/<tools_protocol>[\s\S]*?<\/tools_protocol>/i);
+  if (specMatch) {
+    specBlock = specMatch[0];
+    body = (body.slice(0, specMatch.index) + body.slice(specMatch.index + specBlock.length)).replace(/\n{3,}/g, '\n\n').trim();
+  }
+  let remLine = '';
+  const remMatch = body.match(/\n?\[Reminder\][^\r\n]*$/);
+  if (remMatch) {
+    remLine = remMatch[0].startsWith('\n') ? remMatch[0] : `\n${remMatch[0]}`;
+    body = body.slice(0, remMatch.index).trimEnd();
+  }
+
+  if (specBlock && specBlock.length > Math.floor(maxChars * 0.65)) {
+    specBlock = shrinkToolsSpecDescriptions(specBlock);
+    if (specBlock.length > Math.floor(maxChars * 0.8)) {
+      specBlock = specBlock.replace(/"description"\s*:\s*"(?:[^"\\]|\\.)*",?/g, '');
+    }
+  }
+  const preservedLen = (specBlock ? specBlock.length + 2 : 0) + remLine.length;
+  const avail = Math.max(800, maxChars - preservedLen - 96);
+  if (body.length > avail) {
+    const headLen = Math.floor(avail * 0.3);
+    const tailLen = Math.max(300, avail - headLen);
+    const omitted = body.length - headLen - tailLen;
+    body = `${body.slice(0, headLen)}\n\n[... omitted ${omitted} chars to fit upstream message length limit ...]\n\n${body.slice(body.length - tailLen)}`;
+  }
+  const out = [body, specBlock].filter(Boolean).join('\n\n') + remLine;
+  if (out.length <= maxChars) return out;
+  if (specBlock && specBlock.length < maxChars - 200) {
+    const restMax = maxChars - specBlock.length - remLine.length - 40;
+    const trimmedBody = restMax > 100 ? body.slice(body.length - restMax) : '';
+    return [trimmedBody, specBlock].filter(Boolean).join('\n\n') + remLine;
+  }
+  return out.slice(0, maxChars);
+}
+
+function shrinkToolResults(turnText, perResultMax) {
+  return String(turnText || '').replace(
+    /(^|\n)(\[tool_result\b[^\]]*\][^\r\n]*\r?\n)([\s\S]*?)(?=(?:\n\[(?:tool_result|Assistant|client|Reminder)|$))/g,
+    (_, lead, hdr, body) => {
+      if (body.length <= perResultMax) return `${lead}${hdr}${body}`;
+      const headLen = Math.floor(perResultMax * 0.65);
+      const tailLen = Math.max(60, perResultMax - headLen - 40);
+      const omitted = body.length - headLen - tailLen;
+      return `${lead}${hdr}${body.slice(0, headLen)}\n...[omitted ${omitted} chars of earlier tool output]...\n${body.slice(body.length - tailLen)}`;
+    },
+  );
+}
+
+export function compactTurnsToTranscript(turns, maxChars = 90000) {
+  const SEP = '\n\n===== 对话轮次分隔 =====\n\n';
+  if (!Array.isArray(turns) || !turns.length) return '';
+  let cur = turns.map((t) => String(t ?? ''));
+  let joined = cur.join(SEP);
+  if (joined.length <= maxChars) return joined;
+
+  // Pass 1: 优先压缩历史 [tool_result] 正文（保留最近一轮不动）
+  cur = cur.map((t, idx) => (idx < cur.length - 1 ? shrinkToolResults(t, 1200) : t));
+  joined = cur.join(SEP);
+  if (joined.length <= maxChars) return joined;
+
+  // Pass 2: 进一步收紧历史 [tool_result]，若最后一轮自身超大也适度裁剪
+  const lastToolCap = Math.max(1500, Math.floor(maxChars * 0.25));
+  cur = cur.map((t, idx) => shrinkToolResults(t, idx < cur.length - 1 ? 350 : lastToolCap));
+  joined = cur.join(SEP);
+  if (joined.length <= maxChars) return joined;
+
+  // Pass 3: 保留首轮（System Context + <tools_protocol>）与末尾最新若干轮，丢弃最早中间轮次
+  const specInHead = cur[0].match(/<tools_protocol>[\s\S]*?<\/tools_protocol>/i)?.[0]?.length || 0;
+  const headMax = Math.max(
+    Math.floor(maxChars * 0.45),
+    Math.min(maxChars - 1200, specInHead + 800),
+  );
+  const headTurn = cur[0].length > headMax ? clampSingleMessage(cur[0], headMax) : cur[0];
+  if (cur.length === 1) return clampSingleMessage(headTurn, maxChars);
+
+  const tailReserve = Math.max(400, maxChars - headTurn.length - SEP.length * 2 - 90);
+  const tailKept = [];
+  let used = 0;
+  for (let i = cur.length - 1; i >= 1; i--) {
+    let seg = cur[i];
+    if (tailKept.length === 0 && seg.length > tailReserve) {
+      seg = clampSingleMessage(seg, tailReserve);
+    }
+    const cost = seg.length + (tailKept.length ? SEP.length : 0);
+    if (tailKept.length > 0 && used + cost > tailReserve) break;
+    tailKept.unshift(seg);
+    used += cost;
+  }
+  const omittedCount = Math.max(0, cur.length - 1 - tailKept.length);
+  const parts = omittedCount > 0
+    ? [headTurn, `[... ${omittedCount} earlier turns omitted to fit upstream single-message limit ...]`, ...tailKept]
+    : [headTurn, ...tailKept];
+  joined = parts.join(SEP);
+  return joined.length <= maxChars ? joined : clampSingleMessage(joined, maxChars);
+}
+
 function isValidJsonEscape(str, idx) {
   const nx = str[idx + 1];
   if (!nx) return false;
@@ -916,15 +1026,23 @@ export function looksLikeBrokenToolCall(text) {
     TOOLCALL_BLOCK_RE.lastIndex = 0;
     if (TOOLCALL_BLOCK_RE.exec(t) === null) return true;
     const extracted = extractToolCalls(t);
-    if (!extracted.calls.length) return true;
+    return !extracted.calls.length;
   }
   if (/<(?:tool_call|function_call)\b/i.test(t)) {
     XML_TOOLCALL_RE.lastIndex = 0;
     if (XML_TOOLCALL_RE.exec(t) === null) return true;
     const extracted = extractToolCalls(t);
-    if (!extracted.calls.length) return true;
+    return !extracted.calls.length;
+  }
+  if (/```(?:json)?[ \t]*\r?\n/.test(t)) {
+    ANY_FENCE_BLOCK_RE.lastIndex = 0;
+    let fm;
+    while ((fm = ANY_FENCE_BLOCK_RE.exec(t))) {
+      if (parseBlockItems(fm[1], null, false).length) return false;
+    }
   }
   if (/(?:^|\n)[ \t]*[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:[\s\S]*"(?:arguments|parameters)"[ \t\r\n]*:/.test(t)) {
+    BARE_TOOLCALL_START_RE.lastIndex = 0;
     const startMatch = BARE_TOOLCALL_START_RE.exec(t);
     BARE_TOOLCALL_START_RE.lastIndex = 0;
     if (startMatch) {

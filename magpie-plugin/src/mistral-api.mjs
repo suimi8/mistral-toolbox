@@ -362,12 +362,14 @@ function httpError(prefix, r) {
   const cfChallenged = r.status === 403 && /Just a moment|cf-chl|cloudflare/i.test(body);
   const authFailed = r.status === 401 || (r.status === 403 && !cfChallenged && /unauthorized|unauthenticated|invalid.*session|forbidden/i.test(body));
   const isBurstLimit = r.status === 429 && /Message rate limit reached|"code"\s*:\s*6200/i.test(body);
+  const contentTooLong = (r.status === 400 || r.status === 413 || r.status === 422) && /content too long|message too long|too long|exceeds.*(?:max|limit|length)|payload too large/i.test(body);
   const hdrRetry = parseInt(r.headers?.['retry-after'] || '0', 10) || 0;
   const err = new Error(cfChallenged
     ? `${prefix}: 出口 IP 被 Cloudflare 挑战（IP 风控）。建议：等 10-30 分钟再试，或用 --proxy 换出口 IP`
     : `${prefix} HTTP ${r.status}: ${body.slice(0, 300)}`);
   err.status = r.status;
   err.shortRateLimit = isBurstLimit;
+  err.contentTooLong = contentTooLong;
   err.retryAfter = hdrRetry || (isBurstLimit ? 60 : 0);
   err.rateLimited = r.status === 429;
   err.cfChallenged = cfChallenged;
@@ -403,6 +405,7 @@ export async function newChat(cookie, text, productTypeOrOpts = 'work') {
     const e = new Error(`newChat 业务错误: ${err.json?.message}`);
     e.status = code || 400;
     e.authFailed = e.status === 401;
+    e.contentTooLong = /content too long|message too long|too long/i.test(String(err.json?.message || ''));
     throw e;
   }
   const data = j?.[0]?.result?.data?.json;

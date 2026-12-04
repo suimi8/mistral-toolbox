@@ -23,18 +23,22 @@ import { loadTokensFile, saveTokensFile, testFeimaoTokens } from './mailbox.mjs'
 import { inspectCardPool, saveCardsFile, loadAccountsFile } from './account-store.mjs';
 import { renderPanelHtml } from './panel-html.mjs';
 import {
-  contentToText,
-  formatResponseFormatDirective,
   buildToolsPlan,
-  extractToolCalls,
-  normalizeToolChoice,
-  tipHashOf,
+  clampSingleMessage,
+  compactTurnsToTranscript,
+  contentToText,
   dropEchoIfOurs,
-  makeCollector,
+  extractToolCalls,
+  formatResponseFormatDirective,
   liveSendWithNudge,
-  sendPlanTurn,
+  makeCollector,
+  normalizeToolChoice,
   resolveToolOutput,
+  sendPlanTurn,
+  tipHashOf,
 } from './tools-bridge.mjs';
+
+const CONTENT_BUDGETS = [90000, 56000, 32000, 18000];
 
 export const DEFAULT_MODEL_IDS = [
   'mistral-large-4-0',
@@ -542,10 +546,11 @@ export function createPoolEngine(options = {}) {
     };
   }
 
-  async function executeTurn({ messages, conv, acc, onDelta, onReasoningDelta, m, chatOpts = {} }) {
+  async function executeTurn({ messages, conv, acc, onDelta, onReasoningDelta, m, chatOpts = {}, maxChars = CONTENT_BUDGETS[0] }) {
     const lastUser = [...messages].reverse().find((m0) => m0?.role === 'user');
     if (!lastUser) throw new Error('messages 里没有 user 消息');
-    const lastText = contentToText(lastUser.content);
+    const rawLastText = contentToText(lastUser.content);
+    const lastText = clampSingleMessage(rawLastText, maxChars);
     const lastContentSig = typeof lastUser.content === 'string'
       ? lastUser.content
       : JSON.stringify(lastUser.content ?? '');
@@ -561,63 +566,108 @@ export function createPoolEngine(options = {}) {
     if (!conv) {
       const firstUser = messages.find((msg) => msg.role === 'user');
       const firstBase = contentToText(firstUser.content);
-      const firstText = sysText ? `[System Context]\n${sysText}\n\n${firstBase}` : firstBase;
+      const rawFirstText = sysText ? `[System Context]\n${sysText}\n\n${firstBase}` : firstBase;
       const firstFiles = await resolveMessageFiles(cookie, firstUser.content, fileOpts);
-      const created = await newChat(cookie, firstText, {
-        signal: chatOpts.signal,
-        proxy: chatOpts.proxy ?? defaultProxy,
-        ...(firstFiles.length ? { files: firstFiles } : {}),
-      });
-      conv = { chatId: created.chatId, acc };
       const single = messages.filter((msg) => msg.role === 'user').length === 1;
-
-      if (single) {
-        const col = makeCollector();
-        const evs = [];
-        const t0 = Date.now();
-        await sendChat(cookie, {
-          chatId: conv.chatId,
-          messageInput: firstText,
-          ...(firstFiles.length ? { messageFiles: firstFiles } : {}),
-          mode: 'start',
-          modelConfig: chatOpts.modelConfig,
-          signal: chatOpts.signal,
-          proxy: chatOpts.proxy ?? defaultProxy,
-          onDelta: (e) => {
-            if (m && !m.ttftAt) m.ttftAt = Date.now() - t0;
-            evs.push(e);
-            const d = col.onEvent(e);
-            if (col._lastReasoningDelta && onReasoningDelta) onReasoningDelta(col._lastReasoningDelta);
-            if (d && onDelta) onDelta(d);
-          },
-        });
-        const f = foldStream(evs);
-        const text = col.full || f.assistantText;
-        conv.started = true;
-        conv.lastSentUser = lastText;
-        conv.lastContentSig = lastContentSig;
-        conv.replied = true;
-        conv.lastReply = text;
-        if (m) m.reasoningChars = f.reasoningChars || 0;
-        return { conv, text, reasoningText: col.reasoningFull || f.reasoningText || '' };
-      }
-
       const userMsgs = messages.filter((msg) => msg.role === 'user');
-      for (let i = 0; i < userMsgs.length - 1; i++) {
-        const rawT = contentToText(userMsgs[i].content);
-        const t = i === 0 && sysText ? `[System Context]\n${sysText}\n\n${rawT}` : rawT;
-        const turnFiles = i === 0 ? firstFiles : await resolveMessageFiles(cookie, userMsgs[i].content, fileOpts);
-        await sendChat(cookie, {
-          chatId: conv.chatId,
-          messageInput: t,
-          ...(turnFiles.length ? { messageFiles: turnFiles } : {}),
-          mode: i === 0 ? 'start' : 'append',
-          modelConfig: chatOpts.modelConfig,
-          signal: chatOpts.signal,
-          proxy: chatOpts.proxy ?? defaultProxy,
-        });
+      const lastFiles = single ? firstFiles : await resolveMessageFiles(cookie, lastUser.content, fileOpts);
+
+      const startIdx = Math.max(0, CONTENT_BUDGETS.indexOf(maxChars));
+      for (let bi = startIdx; bi < CONTENT_BUDGETS.length; bi++) {
+        const budget = CONTENT_BUDGETS[bi];
+        const firstText = clampSingleMessage(rawFirstText, budget);
+        let emitted = false;
+        try {
+          const created = await newChat(cookie, firstText, {
+            signal: chatOpts.signal,
+            proxy: chatOpts.proxy ?? defaultProxy,
+            ...(firstFiles.length ? { files: firstFiles } : {}),
+          });
+          const curConv = { chatId: created.chatId, acc };
+
+          if (single) {
+            const col = makeCollector();
+            const evs = [];
+            const t0 = Date.now();
+            await sendChat(cookie, {
+              chatId: curConv.chatId,
+              messageInput: firstText,
+              ...(firstFiles.length ? { messageFiles: firstFiles } : {}),
+              mode: 'start',
+              modelConfig: chatOpts.modelConfig,
+              signal: chatOpts.signal,
+              proxy: chatOpts.proxy ?? defaultProxy,
+              onDelta: (e) => {
+                if (m && !m.ttftAt) m.ttftAt = Date.now() - t0;
+                evs.push(e);
+                const d = col.onEvent(e);
+                if (col._lastReasoningDelta && onReasoningDelta) { emitted = true; onReasoningDelta(col._lastReasoningDelta); }
+                if (d && onDelta) { emitted = true; onDelta(d); }
+              },
+            });
+            const f = foldStream(evs);
+            const text = col.full || f.assistantText;
+            curConv.started = true;
+            curConv.lastSentUser = lastText;
+            curConv.lastContentSig = lastContentSig;
+            curConv.replied = true;
+            curConv.lastReply = text;
+            if (m) m.reasoningChars = f.reasoningChars || 0;
+            return { conv: curConv, text, reasoningText: col.reasoningFull || f.reasoningText || '' };
+          }
+
+          for (let i = 0; i < userMsgs.length - 1; i++) {
+            const rawT = contentToText(userMsgs[i].content);
+            const t = clampSingleMessage(i === 0 && sysText ? `[System Context]\n${sysText}\n\n${rawT}` : rawT, budget);
+            const turnFiles = i === 0 ? firstFiles : await resolveMessageFiles(cookie, userMsgs[i].content, fileOpts);
+            await sendChat(cookie, {
+              chatId: curConv.chatId,
+              messageInput: t,
+              ...(turnFiles.length ? { messageFiles: turnFiles } : {}),
+              mode: i === 0 ? 'start' : 'append',
+              modelConfig: chatOpts.modelConfig,
+              signal: chatOpts.signal,
+              proxy: chatOpts.proxy ?? defaultProxy,
+            });
+          }
+          curConv.started = true;
+
+          const curLastText = clampSingleMessage(rawLastText, budget);
+          const col = makeCollector();
+          const evs = [];
+          const t0 = Date.now();
+          await sendChat(cookie, {
+            chatId: curConv.chatId,
+            messageInput: curLastText,
+            ...(lastFiles.length ? { messageFiles: lastFiles } : {}),
+            mode: 'append',
+            modelConfig: chatOpts.modelConfig,
+            signal: chatOpts.signal,
+            proxy: chatOpts.proxy ?? defaultProxy,
+            onDelta: (e) => {
+              if (m && !m.ttftAt) m.ttftAt = Date.now() - t0;
+              evs.push(e);
+              const d = col.onEvent(e);
+              if (col._lastReasoningDelta && onReasoningDelta) { emitted = true; onReasoningDelta(col._lastReasoningDelta); }
+              if (d && onDelta) { emitted = true; onDelta(d); }
+            },
+          });
+          curConv.lastSentUser = curLastText;
+          curConv.lastContentSig = lastContentSig;
+          curConv.replied = true;
+          const f = foldStream(evs);
+          const text = col.full || f.assistantText;
+          curConv.lastReply = text;
+          if (m) m.reasoningChars = f.reasoningChars || 0;
+          return { conv: curConv, text, reasoningText: col.reasoningFull || f.reasoningText || '' };
+        } catch (err) {
+          if (err?.contentTooLong && !emitted && bi + 1 < CONTENT_BUDGETS.length) {
+            console.log(`[压缩] 对话触发上游 Content too long，自动压缩至 ${CONTENT_BUDGETS[bi + 1]} 字符重试...`);
+            continue;
+          }
+          throw err;
+        }
       }
-      conv.started = true;
     } else if (conv.lastContentSig === lastContentSig && conv.replied) {
       return { conv, text: conv.lastReply || '', reasoningText: '', replay: true };
     }
@@ -626,22 +676,31 @@ export function createPoolEngine(options = {}) {
     const col = makeCollector();
     const evs = [];
     const t0 = Date.now();
-    await sendChat(cookie, {
-      chatId: conv.chatId,
-      messageInput: lastText,
-      ...(lastFiles.length ? { messageFiles: lastFiles } : {}),
-      mode: conv.started ? 'append' : 'start',
-      modelConfig: chatOpts.modelConfig,
-      signal: chatOpts.signal,
-      proxy: chatOpts.proxy ?? defaultProxy,
-      onDelta: (e) => {
-        if (m && !m.ttftAt) m.ttftAt = Date.now() - t0;
-        evs.push(e);
-        const d = col.onEvent(e);
-        if (col._lastReasoningDelta && onReasoningDelta) onReasoningDelta(col._lastReasoningDelta);
-        if (d && onDelta) onDelta(d);
-      },
-    });
+    let emittedCont = false;
+    try {
+      await sendChat(cookie, {
+        chatId: conv.chatId,
+        messageInput: lastText,
+        ...(lastFiles.length ? { messageFiles: lastFiles } : {}),
+        mode: conv.started ? 'append' : 'start',
+        modelConfig: chatOpts.modelConfig,
+        signal: chatOpts.signal,
+        proxy: chatOpts.proxy ?? defaultProxy,
+        onDelta: (e) => {
+          if (m && !m.ttftAt) m.ttftAt = Date.now() - t0;
+          evs.push(e);
+          const d = col.onEvent(e);
+          if (col._lastReasoningDelta && onReasoningDelta) { emittedCont = true; onReasoningDelta(col._lastReasoningDelta); }
+          if (d && onDelta) { emittedCont = true; onDelta(d); }
+        },
+      });
+    } catch (err) {
+      if (err?.contentTooLong && !emittedCont) {
+        console.log('[压缩] 续聊触发上游 Content too long，自动压缩并重建会话重试...');
+        return executeTurn({ messages, conv: null, acc, onDelta, onReasoningDelta, m, chatOpts, maxChars: CONTENT_BUDGETS[1] });
+      }
+      throw err;
+    }
     conv.started = true;
     conv.lastSentUser = lastText;
     conv.lastContentSig = lastContentSig;
@@ -662,7 +721,7 @@ export function createPoolEngine(options = {}) {
     return { conv, text, nativeCalls };
   }
 
-  async function executeTurnPlanFresh({ plan, messages, acc, m, flat = false, chatOpts = {} }) {
+  async function executeTurnPlanFresh({ plan, messages, acc, m, flat = false, chatOpts = {}, startBudgetIdx = 0 }) {
     const cookie = acc.cookie;
     const turns = plan.turns;
     const turnContents = plan.turnContents || [];
@@ -671,43 +730,43 @@ export function createPoolEngine(options = {}) {
     const requiredFnName = reqTc.name;
     const fileOpts = { signal: chatOpts.signal, proxy: chatOpts.proxy ?? defaultProxy };
 
-    if (turns.length > 1) {
-      const transcript = turns.join('\n\n===== 对话轮次分隔 =====\n\n');
-      const flatParts = turnContents.flatMap((c) => (Array.isArray(c) ? c : []));
-      const flatFiles = flatParts.length ? await resolveMessageFiles(cookie, flatParts, fileOpts) : [];
-      const created = await newChat(cookie, transcript, {
-        signal: chatOpts.signal,
-        proxy: chatOpts.proxy ?? defaultProxy,
-        ...(flatFiles.length ? { files: flatFiles } : {}),
-      });
-      const conv = { chatId: created.chatId, acc };
-      const r = await liveSendWithNudge(cookie, conv, transcript, m, {
-        canNudgeFabrication: false,
-        hasSpec: !!plan.hasSpec,
-        requireToolCall,
-        requiredFnName,
-        chatOpts,
-        messageFiles: flatFiles,
-      });
-      return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls, plan.toolsSig), reasoningText: r.reasoningText || '' };
-    }
+    const flatParts = turns.length > 1
+      ? turnContents.flatMap((c) => (Array.isArray(c) ? c : []))
+      : null;
+    const msgFiles = turns.length > 1
+      ? (flatParts.length ? await resolveMessageFiles(cookie, flatParts, fileOpts) : [])
+      : await resolveMessageFiles(cookie, turnContents[0], fileOpts);
 
-    const turn0Files = await resolveMessageFiles(cookie, turnContents[0], fileOpts);
-    const created = await newChat(cookie, turns[0], {
-      signal: chatOpts.signal,
-      proxy: chatOpts.proxy ?? defaultProxy,
-      ...(turn0Files.length ? { files: turn0Files } : {}),
-    });
-    const conv = { chatId: created.chatId, acc };
-    const r = await liveSendWithNudge(cookie, conv, turns[0], m, {
-      canNudgeFabrication: plan.hasSpec && plan.turns.length === 1,
-      hasSpec: !!plan.hasSpec,
-      requireToolCall,
-      requiredFnName,
-      chatOpts,
-      messageFiles: turn0Files,
-    });
-    return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls, plan.toolsSig), reasoningText: r.reasoningText || '' };
+    for (let bi = startBudgetIdx; bi < CONTENT_BUDGETS.length; bi++) {
+      const budget = CONTENT_BUDGETS[bi];
+      const promptText = turns.length > 1
+        ? compactTurnsToTranscript(turns, budget)
+        : clampSingleMessage(turns[0], budget);
+      try {
+        const created = await newChat(cookie, promptText, {
+          signal: chatOpts.signal,
+          proxy: chatOpts.proxy ?? defaultProxy,
+          ...(msgFiles.length ? { files: msgFiles } : {}),
+        });
+        const conv = { chatId: created.chatId, acc };
+        const r = await liveSendWithNudge(cookie, conv, promptText, m, {
+          canNudgeFabrication: turns.length === 1 ? plan.hasSpec : false,
+          hasSpec: !!plan.hasSpec,
+          requireToolCall,
+          requiredFnName,
+          chatOpts,
+          messageFiles: msgFiles,
+        });
+        return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls, plan.toolsSig), reasoningText: r.reasoningText || '' };
+      } catch (err) {
+        if (err?.contentTooLong && bi + 1 < CONTENT_BUDGETS.length) {
+          console.log(`[压缩] 单条消息触发上游 Content too long，自动压缩至 ${CONTENT_BUDGETS[bi + 1]} 字符重试...`);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('Content too long');
   }
 
   async function executeTurnPlan({ plan, messages, conv, acc, m, chatOpts = {} }) {
@@ -744,15 +803,24 @@ export function createPoolEngine(options = {}) {
         );
         if (p2 && p2.turns.length === 1) {
           const p2Files = await resolveMessageFiles(acc.cookie, p2.turnContents?.[0], fileOpts);
-          const r = await liveSendWithNudge(acc.cookie, conv, p2.turns[0], m, {
-            canNudgeFabrication: !p2.turns[0].includes('[tool_result'),
-            hasSpec: !!(plan.hasSpec || conv.toolsSig),
-            requireToolCall,
-            requiredFnName,
-            chatOpts,
-            messageFiles: p2Files,
-          });
-          return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls, plan.toolsSig || conv.toolsSig), reasoningText: r.reasoningText || '' };
+          const p2Text = clampSingleMessage(p2.turns[0], CONTENT_BUDGETS[0]);
+          try {
+            const r = await liveSendWithNudge(acc.cookie, conv, p2Text, m, {
+              canNudgeFabrication: !p2Text.includes('[tool_result'),
+              hasSpec: !!(plan.hasSpec || conv.toolsSig),
+              requireToolCall,
+              requiredFnName,
+              chatOpts,
+              messageFiles: p2Files,
+            });
+            return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls, plan.toolsSig || conv.toolsSig), reasoningText: r.reasoningText || '' };
+          } catch (err) {
+            if (err?.contentTooLong) {
+              console.log('[压缩] 续聊触发上游 Content too long，自动切换为压缩后的新会话重试...');
+              return executeTurnPlanFresh({ plan, messages, acc, m, flat: true, chatOpts, startBudgetIdx: 1 });
+            }
+            throw err;
+          }
         }
         if (!p2) {
           return { conv, text: conv.lastReply || '', nativeCalls: conv.lastNativeCalls || [], reasoningText: '', replay: true };

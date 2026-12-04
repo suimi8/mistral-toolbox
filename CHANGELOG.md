@@ -1,5 +1,16 @@
 # 更新日志
 
+## [1.3.3] - 2026-12-05
+
+### 修复
+
+- **超长上下文自动压缩与 Le Chat `Content too long` 自动缩容恢复**：
+  - 修复长会话打平时单条消息超过 Le Chat 上游 tRPC 单消息长度上限（报错 `HTTP 400: Content too long`）、导致 Codex 误报 `ran out of room in the model's context window` 的问题。
+  - 新增 `compactTurnsToTranscript` 与 `clampSingleMessage`：优先保留完整 `<tools_protocol>`、首轮系统上下文与最新对话/用户提问，分级收缩早期冗余 `[tool_result]` 输出或裁剪最早中间轮次。
+  - 在 `executeTurnPlanFresh` / `executeTurnPlan` / `executeTurn` 中以 `[90000, 56000, 32000, 18000]` 梯度自动压缩并在触发 `contentTooLong`（400/413/422）时自动缩容或重建压缩会话无感恢复。
+- **修复 `looksLikeBrokenToolCall` 对合法闭合围栏块的误判**：
+  - 修复标准 ```` ```tool_calls ```` / XML / 无标签闭合代码块穿透到末尾裸 JSON 截断检查而多打一次催促请求的问题。
+
 ## [1.3.2] - 2026-12-05
 
 ### 修复

@@ -26,6 +26,8 @@ import { createPoolEngine } from '../src/pool-engine.mjs';
 import {
   adaptNativeArgs,
   buildToolsPlan,
+  clampSingleMessage,
+  compactTurnsToTranscript,
   detectClientCwd,
   extractClientTools,
   looksLikeBrokenToolCall,
@@ -1662,6 +1664,109 @@ await test('拦截 web 端「无法访问本地文件系统 / 请切换 Vibe 桌
     assert.equal(j.choices[0].finish_reason, 'tool_calls');
     assert.equal(j.choices[0].message.tool_calls[0].function.name, 'exec_command');
     assert.deepEqual(JSON.parse(j.choices[0].message.tool_calls[0].function.arguments), { cmd: 'dir' });
+  } finally {
+    setRequestTransport(null);
+  }
+});
+
+// ---------- 22. 超长上下文自动压缩 + 上游 newChat/append 400 "Content too long" 自动缩容恢复 ----------
+await test('超长历史自动压缩（保留 <tools_protocol> 与最新轮）及 newChat/append Content too long 自动缩容重放', async () => {
+  const codexTools = [
+    { type: 'function', function: { name: 'exec_command', description: 'Run local command', parameters: { type: 'object', properties: { cmd: { type: 'string' } }, required: ['cmd'] } } },
+  ];
+
+  // 1) compactTurnsToTranscript 单元测试：140K+ 字符压到 20K 内且保留 <tools_protocol> 与末轮问题
+  const fakeSpec = '<tools_protocol>\n[{"name":"exec_command","parameters":{"type":"object"}}]\n</tools_protocol>';
+  const turns = [
+    `[System Context]\nrules\n\ninitial ask\n\n${fakeSpec}`,
+    ...Array.from({ length: 12 }, (_, i) => `[Assistant]\ncall ${i}\n\n[tool_result name="exec_command" id="id-${i}"]\n${'A'.repeat(10000)}`),
+    '[Assistant]\nstep done\n\nfinal specific user question',
+  ];
+  const compacted = compactTurnsToTranscript(turns, 20000);
+  assert.ok(compacted.length <= 20000, `expected <= 20000, got ${compacted.length}`);
+  assert.ok(compacted.includes('<tools_protocol>'));
+  assert.ok(compacted.includes('</tools_protocol>'));
+  assert.ok(compacted.includes('final specific user question'));
+  assert.ok(compacted.includes('omitted'));
+
+  // clampSingleMessage 保留 <tools_protocol>
+  const bigSingle = `${'B'.repeat(40000)}\n\n${fakeSpec}\n[Reminder] Output ONLY tool_calls.`;
+  const clamped = clampSingleMessage(bigSingle, 8000);
+  assert.ok(clamped.length <= 8000, `expected <= 8000, got ${clamped.length}`);
+  assert.ok(clamped.includes('<tools_protocol>') && clamped.includes('</tools_protocol>'));
+
+  // 2) 端到端 newChat HTTP 400 "Content too long" (>25K 拒收，自动一路缩容到 <=25K 并返回 tool_calls)
+  const triedLengths = [];
+  const tRPC400 = JSON.stringify([{
+    error: {
+      json: {
+        message: '[{"code":"custom","path":["content"],"message":"Content too long"}]',
+        code: -32600,
+        data: { code: 'BAD_REQUEST', httpStatus: 400 },
+      },
+    },
+  }]);
+  let failAppendOnce = true;
+
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      const b = JSON.parse(opts.body);
+      const txt = b?.['0']?.json?.content?.[0]?.text || '';
+      triedLengths.push(txt.length);
+      if (txt.length > 25000) {
+        return { status: 400, headers: {}, text: tRPC400 };
+      }
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-cmp-${triedLengths.length}` } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      const b = JSON.parse(opts.body);
+      if (b.mode === 'append' && failAppendOnce) {
+        failAppendOnce = false;
+        return { status: 400, headers: {}, text: tRPC400 };
+      }
+      return { status: 200, headers: {}, text: makeChatPatches({ text: '```tool_calls\n[{"name":"exec_command","arguments":{"cmd":"echo recovered"}}]\n```' }) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const eng = createPoolEngine({ staticAccounts: [{ email: 'u@test', cookie: 'ory_session_1=x', pro: true }] });
+    const longMsgs = [
+      { role: 'user', content: 'start' },
+      ...Array.from({ length: 10 }, (_, i) => ([
+        { role: 'assistant', content: '', tool_calls: [{ id: `c${i}`, type: 'function', function: { name: 'exec_command', arguments: '{"cmd":"cat"}' } }] },
+        { role: 'tool', tool_call_id: `c${i}`, content: `OUT_${i}_` + 'X'.repeat(11000) },
+      ])).flat(),
+      { role: 'assistant', content: 'ready' },
+      { role: 'user', content: '请继续执行 echo recovered' },
+    ];
+    const r1 = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', conversation_id: 'conv-huge', tools: codexTools, messages: longMsgs }),
+    });
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.equal(j1.choices[0].message.tool_calls[0].function.name, 'exec_command');
+    assert.ok(triedLengths.some((l) => l > 25000) && triedLengths.at(-1) <= 25000, `tried=${triedLengths}`);
+
+    // 3) 续聊 append 遭遇 400 Content too long 时自动新建压缩会话并成功返回
+    const r2 = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        conversation_id: 'conv-huge',
+        tools: codexTools,
+        messages: [
+          ...longMsgs,
+          { role: 'assistant', content: '', tool_calls: [{ id: 'c_next', type: 'function', function: { name: 'exec_command', arguments: '{"cmd":"echo recovered"}' } }] },
+          { role: 'tool', tool_call_id: 'c_next', content: 'recovered' },
+        ],
+      }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(failAppendOnce, false);
   } finally {
     setRequestTransport(null);
   }
