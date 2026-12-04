@@ -1,0 +1,1184 @@
+#!/usr/bin/env node
+/**
+ * test/check.mjs — magpie-provider-mistral-pool 离线全功能单测（Node & Bun 均可运行）
+ *
+ * 覆盖：
+ *   1. 插件 hooks（config / auth.methods / loader / provider.models / exposeReasoning）
+ *   2. 直连 Cookie 模式（虚拟基址，不占端口，非流式 / 流式 / include_usage / modelConfig）
+ *   3. 流式预输出提交（429 / 401 + x-magpie-sign-in: expired / 403 CF 挑战透传真实状态码）
+ *   4. tools 协议与 tool_choice: required 催促重试
+ *   5. Vibe 原生工具桥（Bash / Read / Write / Edit / Glob / Grep / ToolSearch + /home/user 路径改写 + flat 重建）
+ *   6. convKey 单轮不误重放 vs 多轮续聊粘性
+ *   7. 多账号池循环容灾（429 -> 401 -> 200；reloadPool 跳过 valid:false）
+ *   8. auth.usage（直连探测 + 池分档额度 + 过期 reset_at 滚动修正）
+ *   9. MAGPIE_MISTRAL_DEBUG=1 下 ReadableStream 请求体安全性
+ *  10. tools/import-accounts.mjs 导入去重与备份
+ */
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import pluginEntry, { MistralPoolPlugin, _internal } from '../index.mjs';
+import { clearUploadCache, setRequestTransport, setUpstreamOrigin } from '../src/mistral-api.mjs';
+import { createPoolEngine } from '../src/pool-engine.mjs';
+import { adaptNativeArgs, detectClientCwd, mapNativeCallToClient, resolveToolOutput } from '../src/tools-bridge.mjs';
+import { clearUsageCache, normalizeFutureReset, probeDirectUsage, probePoolUsage } from '../src/usage.mjs';
+import { importAccountsFile } from '../tools/import-accounts.mjs';
+import { inspectPoolFile } from '../tools/inspect-pool.mjs';
+
+let pass = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    pass++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    console.error(`  ✗ ${name}:`, e?.stack || e);
+    process.exitCode = 1;
+  }
+}
+
+function patchLine(obj) {
+  const s = JSON.stringify(obj);
+  return `${s.length}:${s}\n`;
+}
+
+function makeChatPatches({ msgId = 'msg-1', chunks = [], text = null, reasoning = null } = {}) {
+  const out = [];
+  out.push(patchLine({ type: 'message', messageId: msgId, patches: [{ op: 'replace', path: '/', value: { id: msgId, role: 'assistant', generationStatus: 'in-progress', contentChunks: [] } }] }));
+  let nextIdx = 0;
+  if (reasoning) {
+    out.push(patchLine({ type: 'message', messageId: msgId, patches: [{ op: 'add', path: `/contentChunks/${nextIdx++}`, value: { type: 'text', text: reasoning, _context: { type: 'reasoning' } } }] }));
+  }
+  if (text != null) {
+    const tIdx = nextIdx++;
+    out.push(patchLine({ type: 'message', messageId: msgId, patches: [{ op: 'add', path: `/contentChunks/${tIdx}`, value: { type: 'text', text: '' } }] }));
+    for (const ch of [text.slice(0, Math.ceil(text.length / 2)), text.slice(Math.ceil(text.length / 2))]) {
+      if (ch) out.push(patchLine({ type: 'message', messageId: msgId, patches: [{ op: 'append', path: `/contentChunks/${tIdx}/text`, value: ch }] }));
+    }
+  }
+  for (const c of chunks) {
+    out.push(patchLine({ type: 'message', messageId: msgId, patches: [{ op: 'add', path: `/contentChunks/${nextIdx++}`, value: c }] }));
+  }
+  out.push(patchLine({ type: 'message', messageId: msgId, patches: [{ op: 'replace', path: '/generationStatus', value: 'success' }] }));
+  out.push('0:null\n');
+  return out.join('');
+}
+
+console.log('\n== magpie-provider-mistral-pool 离线全功能单测 ==');
+
+// ---------- 1. 插件 hooks ----------
+await test('插件 hooks 与双登录模式声明', async () => {
+  assert.equal(typeof pluginEntry, 'function');
+  const hooks = await MistralPoolPlugin({}, { exposeReasoning: true, maxConcurrency: 6 });
+  const cfg = {};
+  await hooks.config(cfg);
+  const prov = cfg.provider['mistral-pool'];
+  assert.equal(prov.npm, '@ai-sdk/openai-compatible');
+  assert.equal(Object.keys(prov.models).length, 5);
+  assert.equal(prov.models['mistral-large-4-0'].tool_call, true);
+  assert.equal(prov.models['mistral-large-4-0'].attachment, true);
+  assert.deepEqual(prov.models['mistral-large-4-0'].modalities, { input: ['text', 'image'] });
+  assert.equal(prov.models['mistral-large-4-0'].reasoning, true);
+  const directModels = await hooks.provider.models({ models: {} }, { auth: { key: 'ory_session_x=1', metadata: { mode: 'direct' } } });
+  assert.equal(directModels['mistral-large-4-0'].attachment, true);
+  assert.deepEqual(directModels['mistral-large-4-0'].modalities, { input: ['text', 'image'] });
+  assert.equal(hooks.auth.maxConcurrency, 6);
+  assert.equal(hooks.auth.methods.length, 3);
+  assert.equal(hooks.auth.methods[2].type, 'oauth');
+  assert.equal(hooks.auth.options?.[0]?.key, 'round_robin_all');
+  assert.equal(hooks.auth.options?.[0]?.default, true);
+  assert.equal(typeof hooks.auth.import, 'function');
+  assert.equal(typeof hooks.tool?.mistral_register?.execute, 'function');
+  assert.equal(typeof hooks.tool?.mistral_pool_status?.execute, 'function');
+  const cfg2 = { provider: { 'mistral-pool': { custom: 1 } } };
+  await hooks.config(cfg2);
+  assert.equal(cfg2.provider['mistral-pool'].custom, 1);
+});
+
+// ---------- 2. 直连 Cookie 模式 + modelConfig + reasoning + 流式预输出提交 ----------
+await test('直连模式：modelConfig / reasoning / 流式 / 预输出错误码透传', async () => {
+  const seenRequests = [];
+  let nextBehavior = 'ok';
+
+  setRequestTransport(async (cookie, opts) => {
+    seenRequests.push({ cookie, path: opts.path, body: opts.body ? JSON.parse(opts.body) : null });
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      if (nextBehavior === '401') return { status: 401, headers: {}, text: 'Unauthorized' };
+      if (nextBehavior === '429') return { status: 429, headers: { 'retry-after': '12' }, text: 'rate limited' };
+      if (nextBehavior === 'cf403') return { status: 403, headers: {}, text: '<html>Just a moment... cf-chl</html>' };
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify([{ result: { data: { json: { chatId: `chat-${seenRequests.length}`, messages: { id: 'u1' } } } } }]),
+      };
+    }
+    if (opts.path === '/api/chat') {
+      const payload = makeChatPatches({
+        reasoning: 'internal thought',
+        text: 'Hello ',
+        chunks: [{ type: 'code', language: 'js', code: 'console.log(1);' }],
+      });
+      if (opts.onChunk) {
+        for (const line of payload.split('\n')) {
+          if (line) opts.onChunk(Buffer.from(line + '\n'));
+        }
+      }
+      return { status: 200, headers: {}, text: payload };
+    }
+    return { status: 404, headers: {}, text: 'not found' };
+  });
+
+  try {
+    const hooks = await MistralPoolPlugin({}, { exposeReasoning: true });
+    const getAuth = async () => ({ type: 'api', key: 'ory_session_cool=abc123456', metadata: { mode: 'direct' } });
+    const loader = await hooks.auth.loader(getAuth);
+    assert.ok(loader.baseURL.startsWith('https://mistral-pool.magpie-plugin.invalid/v1'));
+
+    // 非流式 + model 别名映射 + reasoning
+    const r1 = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        reasoning_effort: 'high',
+        temperature: 0.3,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.ok(j1.choices[0].message.content.includes('Hello'));
+    assert.ok(j1.choices[0].message.content.includes('```js\nconsole.log(1);\n```'));
+    assert.equal(j1.choices[0].message.reasoning_content, 'internal thought');
+    const chatReq = seenRequests.find((r) => r.path === '/api/chat');
+    assert.deepEqual(chatReq.body.modelConfig, { model_alias: 'deepseek-v4-1-flash-1017', reasoning_effort: 'high', temperature: 0.3 });
+
+    // 流式 include_usage
+    const r2 = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'mistral-large-4-0',
+        stream: true,
+        stream_options: { include_usage: true },
+        messages: [{ role: 'user', content: 'stream test' }],
+      }),
+    });
+    assert.equal(r2.status, 200);
+    const sse = await r2.text();
+    assert.ok(sse.includes('data: [DONE]'));
+    assert.ok(sse.includes('"reasoning_content":"internal thought"'));
+    assert.ok(sse.includes('"usage_estimated":true'));
+
+    // 流式 429 透传真实状态码与 retry-after
+    nextBehavior = '429';
+    const r429 = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mistral-large-4-0', stream: true, messages: [{ role: 'user', content: '429 test' }] }),
+    });
+    assert.equal(r429.status, 429);
+    assert.equal(r429.headers.get('retry-after'), '12');
+
+    // 流式 401 -> 返回 401 且带 x-magpie-sign-in: expired
+    nextBehavior = '401';
+    const loader401 = await hooks.auth.loader(async () => ({ type: 'api', key: 'ory_session_cool=key401', metadata: { mode: 'direct' } }));
+    const r401 = await loader401.fetch(`${loader401.baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mistral-large-4-0', stream: true, messages: [{ role: 'user', content: '401 test' }] }),
+    });
+    assert.equal(r401.status, 401);
+    assert.equal(r401.headers.get('x-magpie-sign-in'), 'expired');
+
+    // 流式 CF 403 -> 返回 403 + cf_challenged
+    nextBehavior = 'cf403';
+    const loader403 = await hooks.auth.loader(async () => ({ type: 'api', key: 'ory_session_cool=key403', metadata: { mode: 'direct' } }));
+    const r403 = await loader403.fetch(`${loader403.baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mistral-large-4-0', stream: true, messages: [{ role: 'user', content: 'cf test' }] }),
+    });
+    assert.equal(r403.status, 403);
+    const j403 = await r403.json();
+    assert.equal(j403.error.cf_challenged, true);
+  } finally {
+    setRequestTransport(null);
+  }
+});
+
+// ---------- 3. tools 协议与 tool_choice: required 催促重试 ----------
+await test('tools 解析与 tool_choice:required 自动催促重试', async () => {
+  let chatCalls = 0;
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'chat-tool' } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      chatCalls++;
+      const payload = chatCalls === 1
+        ? makeChatPatches({ text: '我先直接回答一下' }) // 第 1 次漏掉 tool_calls
+        : makeChatPatches({ text: '```tool_calls\n[{"name":"get_weather","arguments":{"city":"上海"}}]\n```' });
+      return { status: 200, headers: {}, text: payload };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const eng = createPoolEngine({ staticAccounts: [{ email: 'u@test', cookie: 'ory_session_1=x', pro: true }] });
+    const res = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'mistral-large-4-0',
+        tool_choice: 'required',
+        tools: [{ type: 'function', function: { name: 'get_weather', description: 'weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } } }],
+        messages: [{ role: 'user', content: '查上海天气' }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const j = await res.json();
+    assert.equal(chatCalls, 2);
+    assert.equal(j.choices[0].finish_reason, 'tool_calls');
+    assert.equal(j.choices[0].message.tool_calls[0].function.name, 'get_weather');
+    assert.deepEqual(JSON.parse(j.choices[0].message.tool_calls[0].function.arguments), { city: '上海' });
+  } finally {
+    setRequestTransport(null);
+  }
+});
+
+// ---------- 4. Vibe 原生工具桥与路径改写 ----------
+await test('Vibe 原生工具桥（Bash / Read / Glob / Grep / ToolSearch 路径与参数适配）', async () => {
+  const cwd = detectClientCwd([{ role: 'system', content: 'Primary working directory: D:\\Work\\App' }]);
+  assert.equal(cwd, 'D:\\Work\\App');
+  const clientTools = [
+    { function: { name: 'Bash' } },
+    { function: { name: 'Read' } },
+    { function: { name: 'Glob' } },
+    { function: { name: 'Grep' } },
+    { function: { name: 'ToolSearch' } },
+  ];
+
+  assert.equal(mapNativeCallToClient('bash', clientTools), 'Bash');
+  assert.equal(mapNativeCallToClient('search_tool_functions', clientTools), 'ToolSearch');
+
+  assert.deepEqual(
+    adaptNativeArgs('bash', { cmd: 'cat /home/user/src/a.js' }, 'Bash', cwd),
+    { command: 'cat D:\\Work\\App/src/a.js' },
+  );
+  assert.deepEqual(
+    adaptNativeArgs('read_file', { path: '/home/user/README.md' }, 'Read', cwd),
+    { path: 'D:\\Work\\App/README.md', file_path: 'D:\\Work\\App/README.md' },
+  );
+  assert.deepEqual(
+    adaptNativeArgs('glob', { dir: '/home/user/src', glob: '*.mjs' }, 'Glob', cwd),
+    { path: 'D:\\Work\\App/src', pattern: '*.mjs' },
+  );
+  assert.deepEqual(
+    adaptNativeArgs('grep', { directory: '/home/user', query: 'TODO' }, 'Grep', cwd),
+    { path: 'D:\\Work\\App', pattern: 'TODO' },
+  );
+  assert.deepEqual(
+    adaptNativeArgs('search_tool_functions', { functions: ['mcp__calc__eval'] }, 'ToolSearch', cwd),
+    { query: 'select:mcp__calc__eval', max_results: 5 },
+  );
+
+  // 结果轮防循环：已有文本时忽略重复原生调用
+  const out = resolveToolOutput(
+    { text: '已完成', nativeCalls: [{ id: 'c1', name: 'bash', arguments: { command: 'ls' } }] },
+    { tools: clientTools, messages: [{ role: 'user', content: 'hi' }, { role: 'tool', tool_call_id: 'c0', content: 'ok' }] },
+  );
+  assert.equal(out.calls.length, 0);
+  assert.equal(out.content, '已完成');
+});
+
+// ---------- 5. convKey 单轮不误重放 + 多账号循环容灾 + valid:false 过滤 ----------
+await test('convKey 单轮防撞车 & 多账号 429/401 循环容灾 & valid:false 过滤', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mistral-pool-test-'));
+  const accFile = join(tmp, 'accounts.json');
+  writeFileSync(accFile, JSON.stringify({
+    'dead@test': { email: 'dead@test', valid: false, pro: true, session: { cookies: { ory_session_1: 'dead' } } },
+    'rate@test': { email: 'rate@test', valid: true, pro: true, session: { cookies: { ory_session_1: 'rate' } } },
+    'auth@test': { email: 'auth@test', valid: true, pro: true, session: { cookies: { ory_session_1: 'auth' } } },
+    'good@test': { email: 'good@test', valid: true, pro: false, session: { cookies: { ory_session_1: 'good' } } },
+  }));
+
+  let newChatCount = 0;
+  setRequestTransport(async (cookie, opts) => {
+    if (cookie.includes('dead')) throw new Error('should not pick valid:false account');
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      if (cookie.includes('rate')) return { status: 429, headers: { 'retry-after': '30' }, text: '429' };
+      if (cookie.includes('auth')) return { status: 401, headers: {}, text: '401' };
+      newChatCount++;
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-${newChatCount}` } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      const b = JSON.parse(opts.body);
+      return { status: 200, headers: {}, text: makeChatPatches({ text: `reply:${b.chatId}:${b.messageInput}` }) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const eng = createPoolEngine({ accountsFile: accFile });
+    assert.equal(eng.pool.length, 3); // dead@test 被过滤
+
+    // 429 -> 401 -> good@test 成功
+    const rA = await (await eng.handleFetch('https://x/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mistral-large-4-0', messages: [{ role: 'user', content: '你好' }] }),
+    })).json();
+    assert.equal(rA.account, 'good@test');
+    assert.equal(rA.choices[0].message.content, 'reply:chat-1:你好');
+
+    // 第二次独立发送相同首句 “你好” -> 不能撞车重放 chat-1，应新建 chat-2
+    const rB = await (await eng.handleFetch('https://x/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mistral-large-4-0', messages: [{ role: 'user', content: '你好' }] }),
+    })).json();
+    assert.equal(rB.choices[0].message.content, 'reply:chat-2:你好');
+
+    // 多轮续聊（含 assistant 历史）-> 应粘性复用 chat-2
+    const rC = await (await eng.handleFetch('https://x/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'mistral-large-4-0',
+        messages: [
+          { role: 'user', content: '你好' },
+          { role: 'assistant', content: 'reply:chat-2:你好' },
+          { role: 'user', content: '下一句' },
+        ],
+      }),
+    })).json();
+    assert.equal(rC.choices[0].message.content, 'reply:chat-2:下一句');
+  } finally {
+    setRequestTransport(null);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------- 6. auth.usage（过期 reset_at 修正 + Pro/Free 分档） ----------
+await test('auth.usage：过期 reset_at 滚动到未来且按 Pro/Free 分档', async () => {
+  clearUsageCache();
+  const future = normalizeFutureReset('2026-12-01T00:00:00Z', Date.parse('2026-12-04T12:00:00Z'));
+  assert.ok(future > Date.parse('2026-12-04T12:00:00Z'));
+
+  const tmp = mkdtempSync(join(tmpdir(), 'mistral-usage-'));
+  writeFileSync(join(tmp, 'accounts.json'), JSON.stringify({
+    'p1@test': { email: 'p1@test', valid: true, pro: true, budget: { usage_percentage: 20, reset_at: '2026-12-01T00:00:00Z' }, session: { cookies: { ory_session_1: 'p1' } } },
+    'f1@test': { email: 'f1@test', valid: true, pro: false, budget: { usage_percentage: 80, reset_at: '2026-12-01T00:00:00Z' }, session: { cookies: { ory_session_1: 'f1' } } },
+  }));
+
+  setRequestTransport(async (cookie, opts) => {
+    if (opts.path.includes('user.session')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { isLeChatPro: cookie.includes('p1'), leChatPlan: 'INDIVIDUAL' } } } }]) };
+    }
+    if (opts.path.includes('billing.budget')) {
+      const pct = cookie.includes('p1') ? 15 : 5;
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { usage_percentage: pct, reset_at: '2027-01-01T00:00:00Z' } } } }]) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  const adminSrv = http.createServer((req, res) => {
+    if (req.url === '/admin/pool') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ proAvailable: 1, proCount: 1, freeAvailable: 1, freeCount: 1, blocked: 0 }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => adminSrv.listen(0, '127.0.0.1', r));
+  const port = adminSrv.address().port;
+
+  try {
+    const poolUsage = await probePoolUsage({ base: `http://127.0.0.1:${port}`, projectDir: tmp, liveProbe: true });
+    assert.ok(poolUsage.plan.includes('Pro 1/1'));
+    assert.equal(poolUsage.windows.length, 2);
+    assert.equal(poolUsage.windows[0].name, 'Pro 池月度额度');
+    assert.equal(poolUsage.windows[0].used, 15);
+    assert.ok(poolUsage.windows[0].resetsAt > Date.now());
+    assert.equal(poolUsage.windows[1].name, 'Free 池月度额度');
+    assert.equal(poolUsage.windows[1].used, 5);
+
+    const directUsage = await probeDirectUsage('ory_session_1=p1');
+    assert.ok(directUsage.plan.includes('Pro'));
+    assert.equal(directUsage.windows[0].used, 15);
+  } finally {
+    setRequestTransport(null);
+    adminSrv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------- 7. MAGPIE_MISTRAL_DEBUG=1 ReadableStream body 不消费破坏后续请求 ----------
+await test('MAGPIE_MISTRAL_DEBUG=1 对 ReadableStream 请求体安全', async () => {
+  const prevDebug = process.env.MAGPIE_MISTRAL_DEBUG;
+  const prevTemp = process.env.TEMP;
+  const tmp = mkdtempSync(join(tmpdir(), 'mistral-dbg-'));
+  process.env.MAGPIE_MISTRAL_DEBUG = '1';
+  process.env.TEMP = tmp;
+
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'chat-dbg' } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      return { status: 200, headers: {}, text: makeChatPatches({ text: 'stream-body-ok' }) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const hooks = await MistralPoolPlugin({}, {});
+    const loader = await hooks.auth.loader(async () => ({ type: 'api', key: 'ory_session_dbg=1', metadata: { mode: 'direct' } }));
+    const payload = JSON.stringify({ model: 'mistral-large-4-0', messages: [{ role: 'user', content: 'dbg' }] });
+    const streamBody = new ReadableStream({
+      start(ctrl) {
+        ctrl.enqueue(new TextEncoder().encode(payload));
+        ctrl.close();
+      },
+    });
+    const res = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: streamBody,
+    });
+    assert.equal(res.status, 200);
+    const j = await res.json();
+    assert.equal(j.choices[0].message.content, 'stream-body-ok');
+    assert.ok(existsSync(join(tmp, 'magpie-e2e', 'plugin-req-1.json')));
+  } finally {
+    setRequestTransport(null);
+    if (prevDebug === undefined) delete process.env.MAGPIE_MISTRAL_DEBUG;
+    else process.env.MAGPIE_MISTRAL_DEBUG = prevDebug;
+    if (prevTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = prevTemp;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------- 8. import-accounts.mjs ----------
+await test('tools/import-accounts.mjs 过滤 valid:false、去重并生成备份', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mistral-imp-'));
+  const accFile = join(tmp, 'accounts.json');
+  const cfgDir = join(tmp, 'magpie');
+  mkdirSync(cfgDir, { recursive: true });
+  writeFileSync(join(cfgDir, 'plugin-auth.json'), JSON.stringify({ other: { type: 'api', key: 'keep' } }));
+  writeFileSync(accFile, JSON.stringify({
+    'a@t': { email: 'a@t', valid: true, pro: true, session: { cookies: { ory_session_1: 'ck1' } } },
+    'dup@t': { email: 'dup@t', valid: true, pro: false, session: { cookies: { ory_session_1: 'ck1' } } },
+    'bad@t': { email: 'bad@t', valid: false, pro: true, session: { cookies: { ory_session_1: 'ck2' } } },
+  }));
+  try {
+    const dry = importAccountsFile(accFile, { dryRun: true, configDir: cfgDir });
+    assert.equal(dry.added, 1);
+    assert.equal(dry.skipped, 1);
+    assert.equal(dry.filtered, 1);
+    const real = importAccountsFile(accFile, { configDir: cfgDir });
+    assert.equal(real.added, 1);
+    assert.ok(readdirSync(cfgDir).some((f) => f.startsWith('plugin-auth.json.bak-mistral-')));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------- 9. 多模态图片上传、缓存与 429 切换账号重传 ----------
+await test('多模态图片上传（OpenAI + Anthropic + 缓存 + 429 切换重传）', async () => {
+  clearUploadCache();
+  const uploads = [];
+  const puts = [];
+  const confirms = [];
+  const chatCalls = [];
+  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
+
+  setRequestTransport(async (cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/file.uploadFile')) {
+      const idx = uploads.length + 1;
+      const url = `https://blob.invalid/${cookie.slice(-4)}/img-${idx}.png?sas=1`;
+      uploads.push({ cookie, body: JSON.parse(opts.body) });
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { uploadURLs: [url] } } } }]) };
+    }
+    if (opts.method === 'PUT' && opts.path.startsWith('https://blob.invalid/')) {
+      puts.push({ url: opts.path, headers: opts.headers, bytes: Buffer.byteLength(opts.body) });
+      return { status: 201, headers: {}, text: '' };
+    }
+    if (opts.path.startsWith('/api/trpc/file.confirmUpload')) {
+      confirms.push({ cookie, body: JSON.parse(opts.body) });
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { ok: true } } } }]) };
+    }
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      const b = JSON.parse(opts.body)?.[0]?.json;
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-v-${chatCalls.length}`, files: b?.files || [] } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      const b = JSON.parse(opts.body);
+      chatCalls.push({ cookie, messageFiles: b.messageFiles, messageInput: b.messageInput });
+      if (cookie.includes('accA') && chatCalls.filter((c) => c.cookie.includes('accA')).length === 2) {
+        return { status: 429, headers: { 'retry-after': '30' }, text: 'rate limit' };
+      }
+      return { status: 200, headers: {}, text: makeChatPatches({ text: 'Red square.' }) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const engine = createPoolEngine({
+      staticAccounts: [
+        { email: 'proA@test', cookie: 'ory_session_1=accA', pro: true },
+        { email: 'freeB@test', cookie: 'ory_session_1=accB', pro: false },
+      ],
+    });
+
+    // 1) OpenAI image_url base64（accA）
+    const r1 = await engine.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'mistral-large-4-0',
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: 'What color?' },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${pngB64}` } },
+          ],
+        }],
+      }),
+    });
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.equal(j1.account, 'proA@test');
+    assert.equal(uploads.length, 1);
+    assert.equal(puts[0].headers['x-ms-blob-type'], 'BlockBlob');
+    assert.equal(confirms.length, 1);
+    assert.equal(chatCalls[0].messageFiles.length, 1);
+    assert.ok(chatCalls[0].messageFiles[0].url.includes('accA'));
+
+    // 2) Anthropic image block，同账号同图命中缓存（不重复 uploadFile）+ accA 触发 429 切换 accB 重新上传
+    const r2 = await engine.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'mistral-large-4-0',
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Second ask?' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: pngB64 } },
+          ],
+        }],
+      }),
+    });
+    assert.equal(r2.status, 200);
+    const j2 = await r2.json();
+    assert.equal(j2.account, 'freeB@test');
+    assert.equal(uploads.length, 2); // accA 命中缓存未加；accB 必须重新上传一次
+    assert.ok(chatCalls[2].messageFiles[0].url.includes('accB'));
+  } finally {
+    clearUploadCache();
+    setRequestTransport(null);
+  }
+});
+
+// ---------- 10. OpenAI 参数（stop / max_tokens / response_format）与 404/409 会话失效自动恢复 ----------
+await test('stop 截断、max_tokens 限长、response_format 约束与 404/409 会话自动恢复', async () => {
+  const sentPrompts = [];
+  let chatSeq = 0;
+  let force409Next = false;
+
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-p-${++chatSeq}` } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      const b = JSON.parse(opts.body);
+      sentPrompts.push({ chatId: b.chatId, mode: b.mode, input: b.messageInput });
+      if (force409Next && b.mode === 'append') {
+        force409Next = false;
+        return { status: 409, headers: {}, text: 'stale chat conflict' };
+      }
+      let reply = 'Alpha BetaSTOPignored trailing words';
+      let chunkList = null;
+      if (b.messageInput.includes('long reply')) {
+        reply = '1234567890ABCDEFGHIJ';
+      } else if (b.messageInput.includes('split stream')) {
+        // 故意把 STOP 劈开到两个增量里测 streaming holdback buffer
+        const msgId = 'msg-s';
+        const lines = [
+          patchLine({ type: 'message', messageId: msgId, patches: [{ op: 'replace', path: '/', value: { id: msgId, role: 'assistant', generationStatus: 'in-progress', contentChunks: [{ type: 'text', text: '' }] } }] }),
+          patchLine({ type: 'message', messageId: msgId, patches: [{ op: 'append', path: '/contentChunks/0/text', value: 'Hello ST' }] }),
+          patchLine({ type: 'message', messageId: msgId, patches: [{ op: 'append', path: '/contentChunks/0/text', value: 'OP_NEVER_SEE' }] }),
+          patchLine({ type: 'message', messageId: msgId, patches: [{ op: 'replace', path: '/generationStatus', value: 'success' }] }),
+          '0:null\n',
+        ].join('');
+        if (opts.onChunk) opts.onChunk(Buffer.from(lines));
+        return { status: 200, headers: {}, text: lines };
+      } else if (b.messageInput.includes('json please')) {
+        reply = '{"ok":true}';
+      }
+      const payload = makeChatPatches({ text: reply, ...(chunkList || {}) });
+      if (opts.onChunk) opts.onChunk(Buffer.from(payload));
+      return { status: 200, headers: {}, text: payload };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const engine = createPoolEngine({ staticAccounts: [{ email: 'u@test', cookie: 'ory_session_1=u1', pro: true }] });
+
+    // non-stream stop
+    const rStop = await engine.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'mistral-large-4-0', stop: ['STOP'], messages: [{ role: 'user', content: 'test stop' }] }),
+    });
+    const jStop = await rStop.json();
+    assert.equal(jStop.choices[0].message.content, 'Alpha Beta');
+    assert.equal(jStop.choices[0].finish_reason, 'stop');
+
+    // stream split stop
+    const rStreamStop = await engine.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'mistral-large-4-0', stream: true, stop: 'STOP', messages: [{ role: 'user', content: 'split stream' }] }),
+    });
+    const sseTxt = await rStreamStop.text();
+    const emitted = [...sseTxt.matchAll(/"content":"([^"]*)"/g)].map((m) => m[1]).join('');
+    assert.equal(emitted, 'Hello ');
+    assert.ok(!sseTxt.includes('NEVER_SEE'));
+
+    // max_tokens -> finish_reason: 'length'
+    const rMax = await engine.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'mistral-large-4-0', max_tokens: 2, messages: [{ role: 'user', content: 'long reply' }] }),
+    });
+    const jMax = await rMax.json();
+    assert.equal(jMax.choices[0].message.content, '12345678');
+    assert.equal(jMax.choices[0].finish_reason, 'length');
+
+    // response_format + 409 stale chat recovery
+    const rRF = await engine.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'mistral-large-4-0',
+        conversation_id: 'conv-recover',
+        response_format: { type: 'json_schema', json_schema: { name: 'Res', schema: { type: 'object', properties: { ok: { type: 'boolean' } } } } },
+        messages: [{ role: 'user', content: 'json please' }],
+      }),
+    });
+    assert.equal(rRF.status, 200);
+    assert.ok(sentPrompts.at(-1).input.includes('[Response Format Constraint]'));
+    const cidBefore = (await rRF.json()).chat_id;
+
+    force409Next = true;
+    const rRec = await engine.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'mistral-large-4-0',
+        conversation_id: 'conv-recover',
+        messages: [
+          { role: 'user', content: 'json please' },
+          { role: 'assistant', content: '{"ok":true}' },
+          { role: 'user', content: 'follow up' },
+        ],
+      }),
+    });
+    assert.equal(rRec.status, 200);
+    const jRec = await rRec.json();
+    assert.notEqual(jRec.chat_id, cidBefore);
+  } finally {
+    setRequestTransport(null);
+  }
+});
+
+// ---------- 11. 新增端点（/v1/models/:id、/admin/profile）、进程内账号池回退与启动参数透传 ----------
+await test('端点补齐（models/:id + profile POST）、ensureUp 参数透传与进程内账号池接管', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mistral-inproc-'));
+  const accFile = join(tmp, 'accounts.json');
+  const keyFile = join(tmp, 'proxy_key.txt');
+  const profileFile = join(tmp, 'client_profile.txt');
+  writeFileSync(keyFile, 'secret-pool-key\n');
+  writeFileSync(profileFile, 'web\n');
+  writeFileSync(accFile, JSON.stringify({
+    'pro@test': { email: 'pro@test', valid: true, pro: true, session: { cookies: { ory_session_1: 'p1' } } },
+  }));
+
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'chat-ip' } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      return { status: 200, headers: {}, text: makeChatPatches({ text: 'inproc-ok' }) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const args = _internal.buildSpawnArgs('src/proxy-server.mjs', 8799, tmp, {
+      proOnly: true,
+      exposeReasoning: true,
+      proxy: 'http://127.0.0.1:7897',
+      clientProfile: 'desktop',
+      accountsFile: accFile,
+    }, '');
+    assert.ok(args.includes('--pro-only'));
+    assert.ok(args.includes('--expose-reasoning'));
+    assert.ok(args.includes('--proxy') && args.includes('http://127.0.0.1:7897'));
+    assert.ok(args.includes('--client-profile') && args.includes('desktop'));
+
+    // 直连引擎新管理端点
+    const eng = createPoolEngine({ accountsFile: accFile, keyFile, profileFile });
+    assert.equal((await eng.handleFetch('http://x/v1/models/mistral-large-4-0')).status, 200);
+    assert.equal((await eng.handleFetch('http://x/v1/models/no-such-model')).status, 404);
+    const pPost = await eng.handleFetch('http://x/admin/profile', {
+      method: 'POST',
+      body: JSON.stringify({ profile: 'desktop' }),
+    });
+    assert.equal((await pPost.json()).profile, 'desktop');
+    const pGet = await eng.handleFetch('http://x/admin/profile');
+    assert.equal((await pGet.json()).profile, 'desktop');
+
+    // autoStart: false + 不可达 baseURL -> 自动回退到完整进程内账号池
+    const hooks = await MistralPoolPlugin({}, { autoStart: false, projectDir: tmp, liveQuotaProbe: false });
+    const badLoader = await hooks.auth.loader(async () => ({
+      type: 'api',
+      key: 'wrong-key',
+      metadata: { baseURL: 'http://127.0.0.1:19876', projectDir: tmp },
+    }));
+    const rBad = await badLoader.fetch(`${badLoader.baseURL}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: 'mistral-large-4-0', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(rBad.status, 401);
+    assert.equal(rBad.headers.get('x-magpie-sign-in'), 'expired');
+
+    const okLoader = await hooks.auth.loader(async () => ({
+      type: 'api',
+      key: 'secret-pool-key',
+      metadata: { baseURL: 'http://127.0.0.1:19876', projectDir: tmp },
+    }));
+    assert.ok(okLoader.baseURL.startsWith('https://mistral-pool.magpie-plugin.invalid/v1'));
+    const rOk = await okLoader.fetch(`${okLoader.baseURL}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: 'mistral-large-4-0', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(rOk.status, 200);
+    const jOk = await rOk.json();
+    assert.equal(jOk.choices[0].message.content, 'inproc-ok');
+    assert.equal(jOk.account, 'pro@test');
+  } finally {
+    setRequestTransport(null);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------- 12. tools/inspect-pool.mjs 离线体检 ----------
+await test('tools/inspect-pool.mjs 离线体检（Pro 识别、401 标失效、dry-run 与写回）', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mistral-insp-'));
+  const accFile = join(tmp, 'accounts.json');
+  writeFileSync(accFile, JSON.stringify({
+    'pro@test': { email: 'pro@test', valid: true, pro: false, session: { cookies: { ory_session_1: 'goodck' } } },
+    'dead@test': { email: 'dead@test', valid: true, pro: true, session: { cookies: { ory_session_1: 'deadck' } } },
+  }));
+
+  const whoamiSrv = http.createServer((req, res) => {
+    const ck = String(req.headers.cookie || '');
+    if (ck.includes('goodck')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ active: true, identity: { traits: { email: 'pro@test' } } }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 401 } }));
+  });
+  await new Promise((r) => whoamiSrv.listen(0, '127.0.0.1', r));
+  const { port } = whoamiSrv.address();
+  setUpstreamOrigin(null, `http://127.0.0.1:${port}`);
+
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.includes('user.session')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { isLeChatPro: true, leChatPlan: 'PRO', user: { email: 'pro@test' } } } } }]) };
+    }
+    if (opts.path.includes('billing.budget')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { usage_percentage: 25, reset_at: '2026-12-31T00:00:00.000Z' } } } }]) };
+    }
+    if (opts.path.includes('library.getCurrentUsage')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { usedBytes: 123 } } } }]) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const dry = await inspectPoolFile({ accountsFile: accFile, dryRun: true });
+    assert.equal(dry.checked, 2);
+    assert.equal(dry.valid, 1);
+    assert.equal(dry.pro, 1);
+    assert.equal(dry.invalid, 1);
+    assert.equal(dry.updated, false);
+
+    const real = await inspectPoolFile({ accountsFile: accFile, dryRun: false });
+    assert.equal(real.updated, true);
+    const saved = JSON.parse(await import('node:fs').then((fs) => fs.readFileSync(accFile, 'utf8')));
+    assert.equal(saved['pro@test'].pro, true);
+    assert.equal(saved['pro@test'].budget.usage_percentage, 25);
+    assert.equal(saved['dead@test'].valid, false);
+  } finally {
+    setRequestTransport(null);
+    setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
+    whoamiSrv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------- 13. provider.models 无端口不报 ECONNREFUSED + Free 账号反代与 6200 短限流切换 ----------
+await test('provider.models 本地池无端口零报错 + Free 账号反代轮换与 6200 短冷却', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mistral-free-'));
+  const accFile = join(tmp, 'accounts.json');
+  writeFileSync(accFile, JSON.stringify({
+    'pro1@test': { email: 'pro1@test', valid: true, pro: true, session: { cookies: { ory_session_1: 'p1' } } },
+    'free1@test': { email: 'free1@test', valid: true, pro: false, session: { cookies: { ory_session_1: 'f1' } } },
+    'free2@test': { email: 'free2@test', valid: true, pro: false, session: { cookies: { ory_session_1: 'f2' } } },
+  }));
+
+  let hitSeq = 0;
+  setRequestTransport(async (cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-f-${++hitSeq}` } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      if (cookie.includes('p1')) {
+        return { status: 429, headers: {}, text: JSON.stringify({ detail: 'Message rate limit reached', code: 6200 }) };
+      }
+      if (cookie.includes('f1')) {
+        return { status: 429, headers: {}, text: JSON.stringify({ detail: 'Message rate limit reached', code: 6200 }) };
+      }
+      return { status: 200, headers: {}, text: makeChatPatches({ text: 'free-ok' }) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    // 验证 provider.models 在外部端口未起、autoStart=false 时不触发 failed fetch，直接给出新鲜模型对象
+    const origFetch = globalThis.fetch;
+    let fetchAttempted = false;
+    globalThis.fetch = async (...args) => { fetchAttempted = true; return origFetch(...args); };
+    try {
+      const hooks = await MistralPoolPlugin({}, { autoStart: false, projectDir: tmp, liveQuotaProbe: false });
+      const givenModels = { 'old-stale': { name: 'stale' } };
+      const list = await hooks.provider.models(
+        { models: givenModels },
+        { auth: { type: 'api', key: 'any', metadata: { baseURL: 'http://127.0.0.1:18799', projectDir: tmp } } },
+      );
+      assert.equal(fetchAttempted, false);
+      assert.notEqual(list, givenModels);
+      assert.equal(Object.keys(list).length, 5);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 验证 pro1 -> free1 -> free2 顺延切换 + 6200 短冷却 <= 60s
+    const eng = createPoolEngine({ accountsFile: accFile });
+    const res = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'zai-glm-5-3-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200);
+    const j = await res.json();
+    assert.equal(j.account, 'free2@test');
+    assert.equal(j.choices[0].message.content, 'free-ok');
+    const st = eng.poolStatus();
+    const p1 = st.accounts.find((a) => a.email === 'pro1@test');
+    assert.ok(p1.blockedFor > 0 && p1.blockedFor <= 60);
+
+    // 验证 round-robin 策略能同时轮到 Free 账号
+    const rrEng = createPoolEngine({
+      poolStrategy: 'round-robin',
+      staticAccounts: [
+        { email: 'proA@rr', cookie: 'ory_session_1=ra', pro: true },
+        { email: 'freeB@rr', cookie: 'ory_session_1=rb', pro: false },
+      ],
+    });
+    const used = [];
+    for (let k = 0; k < 2; k++) {
+      const r = await rrEng.handleFetch('http://x/v1/chat/completions', {
+        method: 'POST',
+        body: JSON.stringify({ model: 'mistral-large-4-0', messages: [{ role: 'user', content: `rr-${k}` }] }),
+      });
+      used.push((await r.json()).account);
+    }
+    assert.deepEqual(used.sort(), ['freeB@rr', 'proA@rr']);
+  } finally {
+    setRequestTransport(null);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------- 14. 全流程自动注册与 Free/Pro 全量入池 ----------
+await test('自动注册全流程（Free 直接入池 / Pro 绑卡入池 / 绑卡失败兜底 Free 入池 / /admin/register / auth.authorize / auth.import）', async () => {
+  const { readFileSync } = await import('node:fs');
+  const tmp = mkdtempSync(join(tmpdir(), 'mistral-reg-'));
+  const accFile = join(tmp, 'accounts.json');
+  const cardsFile = join(tmp, 'cards.txt');
+  writeFileSync(cardsFile, '4242424242424242|05|2031|249\n');
+
+  let seq = 0;
+  let declineCard = false;
+  const mockFetch = async (url, init = {}) => {
+    const u = new URL(String(url));
+    const p = u.pathname;
+    const h = new Headers();
+    const jsonRes = (code, obj, cookies = []) => {
+      const hdr = new Headers({ 'content-type': 'application/json' });
+      hdr.getSetCookie = () => cookies;
+      return { ok: code >= 200 && code < 300, status: code, headers: hdr, text: async () => JSON.stringify(obj) };
+    };
+    const textRes = (code, txt) => {
+      const hdr = new Headers({ 'content-type': 'text/plain' });
+      hdr.getSetCookie = () => [];
+      return { ok: code >= 200 && code < 300, status: code, headers: hdr, text: async () => txt };
+    };
+
+    // Mock 肥猫猫邮箱 API
+    if (p === '/mail-api/v1/mailboxes/temp') {
+      const id = ++seq;
+      return jsonRes(200, { code: 0, data: { id: `mb-${id}`, email: `reg${id}@feimao.test`, claim_token: `tk-${id}` } });
+    }
+    if (p.startsWith('/mail-api/v1/mailboxes/temp/') && p.endsWith('/emails')) {
+      return jsonRes(200, {
+        code: 0,
+        data: {
+          emails: [{ from_addr: 'noreply@mistral.ai', received_at_ms: Date.now() + 1000, content_text: 'Your code is 654321' }],
+        },
+      });
+    }
+    // Mock Kratos 注册与验证
+    if (p === '/self-service/registration/browser') {
+      return jsonRes(200, { id: 'reg-flow-1', ui: { nodes: [{ attributes: { name: 'csrf_token', value: 'csrf-r1' } }] } });
+    }
+    if (p === '/self-service/registration') {
+      const body = JSON.parse(init.body || '{}');
+      const ck = `ory_session_1=ck_${encodeURIComponent(body.traits.email)}; Path=/`;
+      return jsonRes(200, { session: { id: 's1', identity: { id: `id-${body.traits.email}` } } }, [ck]);
+    }
+    if (p === '/self-service/verification/browser') {
+      return jsonRes(200, { id: 'ver-flow-1', ui: { nodes: [{ attributes: { name: 'csrf_token', value: 'csrf-v1' } }] } });
+    }
+    if (p === '/self-service/verification') {
+      const body = JSON.parse(init.body || '{}');
+      if (body.email) return jsonRes(200, { state: 'sent_email', ui: { nodes: [{ attributes: { name: 'csrf_token', value: 'csrf-v2' } }] } });
+      if (body.code === '654321') return jsonRes(200, { state: 'passed_challenge' });
+      return jsonRes(400, { ui: { messages: [{ text: 'bad code' }] } });
+    }
+    if (p === '/work') return textRes(200, 'ok');
+    // Mock 地址与地区
+    if (p.includes('uk-address-generator')) return textRes(200, '<strong>10 Downing St, London SW1A 2AA, United Kingdom</strong>');
+    if (u.hostname === 'ipinfo.io') return textRes(200, 'DE');
+    // Mock admin.mistral.ai + Stripe
+    if (p === '/api/local-trpc/user.meSession') return jsonRes(200, { result: { data: { json: { active: true } } } });
+    if (p === '/api/local-trpc/billing.updateInfo') return jsonRes(200, { result: { data: { json: { ok: true } } } });
+    if (p === '/api/local-trpc/billing.createPaymentMethodSetupIntent') return jsonRes(200, { result: { data: { json: { intent_secret: 'seti_123_secret_abc' } } } });
+    if (p.startsWith('/v1/elements/') || p.startsWith('/v1/edge-internal/')) return jsonRes(200, {});
+    if (p === '/v1/setup_intents/seti_123/confirm') {
+      if (declineCard) return jsonRes(402, { error: { code: 'card_declined', decline_code: 'insufficient_funds', message: 'declined' } });
+      return jsonRes(200, { status: 'succeeded' });
+    }
+    if (p === '/v1/setup_intents/seti_123') return jsonRes(200, { status: 'succeeded' });
+    if (p === '/subscription/upgrade/redeem') return textRes(200, 'ok');
+    if (p === '/api/local-trpc/billing.landingCoupon') return jsonRes(200, { result: { data: { json: { reward: { id: 'rw1' } } } } });
+    if (p === '/api/local-trpc/billing.redeemSubscriptionCoupon') return jsonRes(200, { result: { data: { json: { ok: true } } } });
+    if (p === '/api/local-trpc/billing.info') return jsonRes(200, { result: { data: { json: {} } } });
+    return textRes(404, `unhandled ${url}`);
+  };
+
+  setRequestTransport(async (cookie, opts) => {
+    if (opts.path.includes('user.session')) {
+      const isPro = cookie.includes('reg1%40');
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { isLeChatPro: isPro, leChatPlan: isPro ? 'PRO' : 'FREE' } } } }]) };
+    }
+    if (opts.path.includes('billing.budget')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { usage_percentage: 0 } } } }]) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    // 1) 通过 pool-engine /admin/register mode=auto 注册 2 个（1 张卡 -> 第1个升Pro，第2个自动无卡Free），全部入池并热更新进 pool
+    const eng = createPoolEngine({
+      accountsFile: accFile,
+      cardsFile,
+      registrationDefaults: { fetchFn: mockFetch, initialWaitMs: 50, verifyTimeoutMs: 5000 },
+    });
+    const rReg = await eng.handleFetch('http://x/admin/register', {
+      method: 'POST',
+      body: JSON.stringify({ count: 2, concurrency: 1, mode: 'auto' }),
+    });
+    assert.equal(rReg.status, 200);
+    const jReg = await rReg.json();
+    assert.equal(jReg.job.status, 'completed');
+    assert.equal(jReg.job.enrolled, 2);
+    assert.equal(jReg.job.pro, 1);
+    assert.equal(jReg.job.free, 1);
+    assert.equal(eng.pool.length, 2);
+
+    const rAccs = await eng.handleFetch('http://x/admin/accounts');
+    const jAccs = await rAccs.json();
+    assert.equal(jAccs.pro, 1);
+    assert.equal(jAccs.free, 1);
+    assert.equal(jAccs.inPool, 2);
+
+    // 2) 绑卡被拒时，已验证激活的账号依然作为 Free 入池（绝不丢弃）
+    declineCard = true;
+    const { registerAndEnroll } = await import('../src/registrar.mjs');
+    const rFallback = await registerAndEnroll({
+      mode: 'pro',
+      card: '4111111111111111|05|2031|123',
+      accountsFile: accFile,
+      fetchFn: mockFetch,
+      initialWaitMs: 50,
+      verifyTimeoutMs: 5000,
+    });
+    assert.equal(rFallback.ok, true);
+    assert.equal(rFallback.pro, false);
+    assert.equal(rFallback.in_pool, true);
+    assert.ok(rFallback.upgradeError.includes('card_declined'));
+
+    // 3) 插件 auth.methods[2] OAuth 浏览器控制台：/panel + 肥猫 Token 保存与测试 + 策略切换 + 邮箱耗尽自动停止 + 完成接入
+    const mockMagpieOpt = new Map([['round_robin_all', true]]);
+    const hooks = await MistralPoolPlugin({
+      magpie: { option: (_p, k) => mockMagpieOpt.get(k) },
+    }, {
+      projectDir: tmp,
+      accountsFile: accFile,
+      tokensFile: join(tmp, 'feimao_tokens.txt'),
+      inProcess: true,
+      liveQuotaProbe: false,
+      autoStart: false,
+      _regFetch: async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname === '/mail-api/v1/mailboxes/') {
+          const authHdr = String(init?.headers?.authorization || init?.headers?.Authorization || '');
+          if (authHdr.includes('good-tk')) {
+            return {
+              ok: true, status: 200, headers: new Headers(),
+              text: async () => JSON.stringify({ code: 0, data: { items: [{ id: '1' }] } }),
+            };
+          }
+          return {
+            ok: false, status: 401, headers: new Headers(),
+            text: async () => JSON.stringify({ code: 401, message: 'token 无效' }),
+          };
+        }
+        // Mock：reg1(1) reg2(2) reg3(3) + tokens/test guest(4) + exhaust 2个(5,6) 后返回 429
+        if (u.pathname === '/mail-api/v1/mailboxes/temp' && seq >= 6) {
+          return {
+            ok: false, status: 429, headers: new Headers({ 'content-type': 'application/json' }),
+            text: async () => JSON.stringify({ code: 429, message: '今日游客免费额度已用完' }),
+          };
+        }
+        return mockFetch(url, init);
+      },
+      _initialWaitMs: 50,
+      _verifyTimeoutMs: 5000,
+    });
+
+    const oa = await hooks.auth.methods[2].authorize();
+    assert.equal(oa.method, 'auto');
+    assert.ok(oa.url.includes('/panel?oauth='));
+    const panelUrl = new URL(oa.url);
+    const panelOrigin = panelUrl.origin;
+    const oauthSession = panelUrl.searchParams.get('oauth');
+    const cbPromise = oa.callback();
+
+    // 3a) Web Console HTML 可访问
+    const htmlRes = await fetch(oa.url);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    assert.ok(htmlText.includes('Mistral Pool'));
+    assert.ok(htmlText.includes('以邮箱创建不出来停止'));
+
+    // 3b) 肥猫猫 Token 保存与检测接口 + 卡池保存接口
+    const tokSave = await fetch(`${panelOrigin}/admin/tokens`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: '# comment\ngood-token-1234567890\n' }),
+    });
+    const tokSaveJson = await tokSave.json();
+    assert.equal(tokSaveJson.count, 1);
+
+    const tokTest = await fetch(`${panelOrigin}/admin/tokens/test`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: 'good-tk-123456\nbad-tk-123456', checkGuest: true }),
+    });
+    const tokTestJson = await tokTest.json();
+    assert.equal(tokTestJson.totalTokens, 2);
+    assert.equal(tokTestJson.validTokens, 1);
+    assert.equal(tokTestJson.guest.ok, true);
+
+    const cardsRes = await fetch(`${panelOrigin}/admin/cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: '4111111111111111|08|2030|123\n' }),
+    });
+    assert.equal((await cardsRes.json()).ok, true);
+
+    // 3c) 在线切换策略 + 验证 untilMailboxExhausted（邮箱 seq=4,5 成功，seq>=6 429 后优雅停止）
+    const stratSwitch = await fetch(`${panelOrigin}/admin/strategy`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ strategy: 'round-robin' }),
+    });
+    assert.equal((await stratSwitch.json()).strategy, 'round-robin');
+
+    const regExhaustRes = await fetch(`${panelOrigin}/admin/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'free', untilMailboxExhausted: true, concurrency: 2, async: false }),
+    });
+    const regExhaustJson = await regExhaustRes.json();
+    assert.equal(regExhaustJson.job.status, 'completed');
+    assert.equal(regExhaustJson.job.enrolled, 2);
+    assert.equal(regExhaustJson.job.stoppedByMailboxExhausted, true);
+    assert.ok(String(regExhaustJson.job.stopReason).includes('额度') || String(regExhaustJson.job.stopReason).includes('邮箱创建失败'));
+
+    // 3d) 模拟 Magpie 已有上方「Le Chat 池」行后完成 OAuth：回调应返回原池 key（不设 email）以便 settle() 合并进上方那一行，不新增第2行
+    await hooks.auth.loader(async () => ({
+      type: 'api',
+      key: 'sk-mistral-pool-demo-0001',
+      metadata: { baseURL: 'http://127.0.0.1:18799', projectDir: tmp },
+    }));
+    const doneOauth = await fetch(`${panelOrigin}/admin/oauth-complete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ session: oauthSession }),
+    });
+    assert.equal((await doneOauth.json()).ok, true);
+    const authRes = await cbPromise;
+    assert.equal(authRes.type, 'success');
+    assert.equal(authRes.key, 'sk-mistral-pool-demo-0001');
+    assert.equal(authRes.email, undefined);
+    assert.equal(authRes.metadata.baseURL, 'http://127.0.0.1:18799');
+    assert.equal(authRes.metadata.projectDir, tmp);
+
+    const toolRes = JSON.parse(await hooks.tool.mistral_pool_status.execute());
+    assert.equal(toolRes.validInPool, 5);
+    assert.equal(toolRes.pro, 1);
+    assert.equal(toolRes.free, 4);
+
+    // 4) auth.import 导入 accounts.json（无论 Pro/Free 均保留）
+    const accJsonText = readFileSync(accFile, 'utf8');
+    const imported = await hooks.auth.import([accJsonText]);
+    assert.equal(imported.length, 5);
+    assert.equal(imported.filter((x) => x.metadata.pro).length, 1);
+    assert.equal(imported.filter((x) => !x.metadata.pro).length, 4);
+
+    // 5) usage() 展示混合轮询与 Pro/Free 计数
+    const uMeta = await hooks.auth.usage(async () => ({ key: 'any', metadata: { projectDir: tmp, baseURL: 'http://127.0.0.1:18799' } }));
+    assert.ok(uMeta.plan.includes('Pro 1/1') || uMeta.plan.includes('Pro'));
+  } finally {
+    setRequestTransport(null);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
+console.log(`\n===== 离线单测完成：${pass} 通过 / ${process.exitCode ? 1 : 0} 失败 =====`);

@@ -1,0 +1,50 @@
+{
+  "name": "magpie-provider-mistral-pool",
+  "version": "1.0.0",
+  "description": "Magpie/OpenCode provider plugin: Mistral Le Chat dual-mode (reverse-proxy account pool + standalone direct cookie) with streaming, tools/Vibe bridge and quota windows",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "src",
+    "tools",
+    "selftest.mjs",
+    "gateway_e2e.mjs",
+    "mcp-call.mjs",
+    "README.md",
+    "package.json"
+  ],
+  "bin": {
+    "mistral-proxy": "./src/proxy-server.mjs",
+    "mistral-inspect": "./tools/inspect-pool.mjs",
+    "mistral-register": "./tools/register.mjs"
+  },
+  "scripts": {
+    "test": "node test/check.mjs",
+    "selftest": "node selftest.mjs",
+    "e2e": "node gateway_e2e.mjs",
+    "proxy": "node src/proxy-server.mjs",
+    "register": "node tools/register.mjs",
+    "inspect": "node tools/inspect-pool.mjs",
+    "import-accounts": "node tools/import-accounts.mjs"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "mistral",
+    "le-chat",
+    "reverse-proxy"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "Mistral Pool（Le Chat 反代 / 直连）",
+    "summary": {
+      "en": "Mistral Le Chat plugin for Magpie: supports both local reverse-proxy account pool (Pro-first scheduling) and standalone direct cookie mode, with streaming, OpenAI/Vibe tool bridge and quota windows.",
+      "zh": "Mistral Le Chat 完整插件：支持本地反代账号池（Pro 优先轮换）与零端口直连 Cookie 双模式，完整支持流式、函数调用/Vibe 原生工具桥与月度额度窗口。"
+    },
+    "icon": "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23ff7000'/><path d='M14 46 26 18h4l6 16 6-16h4l12 28h-7l-8-19-7 19h-6l-7-19-6 19z' fill='white'/></svg>",
+    "maxConcurrency": 4
+  }
+}

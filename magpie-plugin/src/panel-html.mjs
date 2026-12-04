@@ -1,0 +1,600 @@
+/**
+ * panel-html.mjs — Mistral Pool 自包含本地 Web 控制台（零外部 CDN 依赖）
+ *
+ * 提供：
+ *   1. Pro + Free 账号池状态与实时调度策略切换（混合轮询 vs Pro 优先）
+ *   2. 肥猫猫（feimao_tokens.txt）Token 填写、保存与健康检测
+ *   3. 银行卡池（cards.txt）编辑与统计
+ *   4. 自动注册控制台（支持「直到邮箱创建不出来停止」与固定数量、实时日志/进度、手动停止）
+ *   5. Magpie OAuth 一键回传接入
+ */
+
+export function renderPanelHtml() {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Mistral Pool 控制台 — 账号池 · 肥猫 Token · 自动注册</title>
+<style>
+  :root {
+    --bg: #f6f7fb;
+    --card: #ffffff;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #ea580c;
+    --accent-soft: #fff7ed;
+    --pro: #7c3aed;
+    --pro-soft: #f5f3ff;
+    --free: #0284c7;
+    --free-soft: #f0f9ff;
+    --ok: #16a34a;
+    --ok-soft: #f0fdf4;
+    --err: #dc2626;
+    --err-soft: #fef2f2;
+    --warn: #d97706;
+    --warn-soft: #fffbeb;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  .header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 16px;
+  }
+  .title { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 30px; height: 30px; border-radius: 8px;
+    background: linear-gradient(135deg, #f97316, #ea580c);
+    color: #fff; font-weight: 800; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .badge-pro { background: var(--pro-soft); color: var(--pro); border-color: #ddd6fe; }
+  .badge-free { background: var(--free-soft); color: var(--free); border-color: #bae6fd; }
+  .badge-ok { background: var(--ok-soft); color: var(--ok); border-color: #bbf7d0; }
+  .badge-err { background: var(--err-soft); color: var(--err); border-color: #fecaca; }
+  .badge-warn { background: var(--warn-soft); color: var(--warn); border-color: #fde68a; }
+  .oauth-banner {
+    display: none; background: var(--accent-soft); border: 1px solid #fed7aa;
+    border-radius: 12px; padding: 14px 16px; margin-bottom: 16px;
+    align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .oauth-banner.show { display: flex; }
+  .stats {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 12px; margin-bottom: 16px;
+  }
+  .stat {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .stat-label { font-size: 12px; color: var(--muted); }
+  .stat-val { font-size: 24px; font-weight: 700; margin-top: 2px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px 18px; margin-bottom: 16px;
+  }
+  .grid .card { margin-bottom: 0; }
+  .card h2 {
+    margin: 0 0 10px 0; font-size: 16px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .muted { color: var(--muted); font-size: 13px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 140px; }
+  label { font-size: 12px; font-weight: 600; color: #334155; }
+  input[type="text"], input[type="number"], select, textarea {
+    width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 10px;
+    font-size: 13px; font-family: inherit; background: #fff; color: var(--text);
+  }
+  textarea { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; min-height: 112px; resize: vertical; }
+  input:disabled { background: #f1f5f9; color: var(--muted); }
+  button {
+    border: 1px solid #cbd5e1; background: #fff; color: var(--text);
+    border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 600;
+    cursor: pointer; transition: 0.12s;
+  }
+  button:hover:not(:disabled) { background: #f8fafc; border-color: #94a3b8; }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: #c2410c; border-color: #c2410c; }
+  .btn-danger { background: var(--err); border-color: var(--err); color: #fff; }
+  .btn-danger:hover:not(:disabled) { background: #b91c1c; border-color: #b91c1c; }
+  .btn-ok { background: var(--ok); border-color: var(--ok); color: #fff; }
+  .btn-ok:hover:not(:disabled) { background: #15803d; border-color: #15803d; }
+  .pill-group { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: #f8fafc; }
+  .pill-group button { border: none; border-radius: 0; background: transparent; padding: 7px 12px; font-size: 12px; }
+  .pill-group button.active { background: var(--text); color: #fff; }
+  .progress-wrap { background: #e2e8f0; border-radius: 999px; height: 10px; overflow: hidden; margin: 10px 0; }
+  .progress-bar { height: 100%; background: linear-gradient(90deg, #f97316, #16a34a); width: 0%; transition: width 0.25s; }
+  .logs {
+    background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px;
+    height: 190px; overflow-y: auto; white-space: pre-wrap; word-break: break-all;
+  }
+  .table-wrap { overflow-x: auto; max-height: 360px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { background: #f8fafc; position: sticky; top: 0; font-size: 12px; color: var(--muted); z-index: 1; }
+  .toast { margin-top: 8px; font-size: 12px; min-height: 18px; }
+  .checkline { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; user-select: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div class="title">
+      <span class="logo">M</span>
+      <span>Mistral Pool 控制台</span>
+      <span id="healthBadge" class="badge badge-warn">加载中...</span>
+    </div>
+    <div class="row" style="margin-bottom:0">
+      <div class="pill-group" title="选择反代账号轮询策略">
+        <button id="stratRR" type="button" onclick="setStrategy('round-robin')">Pro + Free 混合轮询</button>
+        <button id="stratPF" type="button" onclick="setStrategy('pro-first')">Pro 优先 / Free 兜底</button>
+      </div>
+      <button type="button" onclick="reloadPool()">热刷新账号池</button>
+    </div>
+  </div>
+
+  <div id="oauthBanner" class="oauth-banner">
+    <div>
+      <strong>正在关联 Magpie 的「Le Chat 池」</strong>
+      <div class="muted">先填写肥猫猫 Token（或使用游客通道），点击「开始注册」。无论 Free 或 Pro 账号都会直接写入总池并刷新上方那一行的池计数，不会额外生成单独账号行。</div>
+      <label class="checkline" style="margin-top:6px">
+        <input type="checkbox" id="autoFinishOauth" />
+        一旦新增注册入池，自动同步刷新 Magpie 总池（若要一直注册到邮箱耗尽再同步，请取消勾选）
+      </label>
+    </div>
+    <button type="button" class="btn-ok" id="btnFinishOauth" onclick="completeOauth()">完成并同步到 Le Chat 池</button>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="stat-label">反代在线账号</div><div class="stat-val" id="stTotal">-</div></div>
+    <div class="stat"><div class="stat-label">Pro 账号（可用 / 总数）</div><div class="stat-val" style="color:var(--pro)" id="stPro">-</div></div>
+    <div class="stat"><div class="stat-label">Free 账号（可用 / 总数）</div><div class="stat-val" style="color:var(--free)" id="stFree">-</div></div>
+    <div class="stat"><div class="stat-label">当前调度策略</div><div class="stat-val" style="font-size:15px;margin-top:8px" id="stStrat">-</div></div>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span>自动批量注册（Free + Pro 全部自动写入 accounts.json 并入池）</span>
+      <span id="jobBadge" class="badge">空闲</span>
+    </h2>
+    <div class="row">
+      <div class="field">
+        <label>注册模式</label>
+        <select id="regMode">
+          <option value="auto">auto（有可用卡尝试升 Pro，无卡或失败仍保留 Free 入池）</option>
+          <option value="free">free（全部注册 Free 账号，不消耗卡）</option>
+          <option value="pro">pro（必须绑卡尝试升 Pro，未用尽前不降级或兜底入池）</option>
+        </select>
+      </div>
+      <div class="field" style="max-width:130px">
+        <label>注册数量</label>
+        <input type="number" id="regCount" value="5" min="1" max="50" />
+      </div>
+      <div class="field" style="max-width:130px">
+        <label>并发协程数</label>
+        <input type="number" id="regConc" value="2" min="1" max="5" />
+      </div>
+      <div class="field" style="max-width:130px">
+        <label>耗尽模式上限</label>
+        <input type="number" id="regMax" value="100" min="1" max="500" disabled />
+      </div>
+    </div>
+    <div class="row">
+      <div class="field">
+        <label>可选：出口代理（仅升级 Pro 通常需要欧洲节点；注册 Free 留空直连）</label>
+        <input type="text" id="regProxy" placeholder="例如 http://127.0.0.1:7897（可留空）" />
+      </div>
+      <div class="field" style="max-width:180px">
+        <label>Pro 优惠码</label>
+        <input type="text" id="regPromo" value="MISTRALVIBE" />
+      </div>
+    </div>
+    <div class="row">
+      <label class="checkline">
+        <input type="checkbox" id="untilExhaust" checked onchange="syncExhaustUI()" />
+        <strong>以邮箱创建不出来停止（持续注册直到肥猫猫 Token 与游客额度都无法再建新邮箱）</strong>
+      </label>
+      <label class="checkline">
+        <input type="checkbox" id="forceGuest" />
+        强制只用肥猫游客邮箱（跳过 Token）
+      </label>
+    </div>
+    <div class="row">
+      <button type="button" class="btn-primary" id="btnStartReg" onclick="startReg()">开始自动注册</button>
+      <button type="button" class="btn-danger" id="btnStopReg" onclick="stopReg()" disabled>停止注册</button>
+      <button type="button" onclick="upgradeFree()" id="btnUpgradeFree" title="使用卡池把现有 Free 账号批量升级 Pro">把现有 Free 账号升 Pro</button>
+      <span id="jobCounters" class="muted"></span>
+    </div>
+    <div class="progress-wrap"><div class="progress-bar" id="jobBar"></div></div>
+    <div id="jobStopReason" class="toast"></div>
+    <div class="logs" id="jobLogs">等待启动任务...</div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>
+        <span>肥猫猫邮箱 Token 管理</span>
+        <span id="tokenCountBadge" class="badge">0 个</span>
+      </h2>
+      <div class="muted" id="tokenPathHint" style="margin-bottom:8px">每行填写 1 个肥猫猫 Token（以 # 开头的行为注释）。不填 Token 时会自动尝试游客临时邮箱通道。</div>
+      <textarea id="tokensText" placeholder="# 粘贴肥猫猫 JWT / Token，每行一个"></textarea>
+      <div class="row" style="margin-top:10px;margin-bottom:0">
+        <button type="button" class="btn-primary" onclick="saveTokens()">保存 Token</button>
+        <button type="button" onclick="testTokens(true)">检测 Token 与游客额度</button>
+      </div>
+      <div class="toast" id="tokensToast"></div>
+      <div id="tokensProbeOut" class="muted" style="font-size:12px;margin-top:6px"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>Pro 银行卡池（cards.txt）</span>
+        <span id="cardsCountBadge" class="badge">0 张可用</span>
+      </h2>
+      <div class="muted" id="cardsPathHint" style="margin-bottom:8px">每行一张，格式：卡号|MM|YYYY|CVC（自动 Luhn 校验并跳过 accounts.json 里已绑定过的卡）。</div>
+      <textarea id="cardsText" placeholder="5312xxxxxxxxxxxx|08|2029|123"></textarea>
+      <div class="row" style="margin-top:10px;margin-bottom:0">
+        <button type="button" class="btn-primary" onclick="saveCards()">保存卡池</button>
+        <button type="button" onclick="loadCards()">重新读取</button>
+      </div>
+      <div class="toast" id="cardsToast"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span>账号池明细（accounts.json 与运行态）</span>
+      <div class="pill-group">
+        <button id="fltAll" class="active" type="button" onclick="setFilter('all')">全部</button>
+        <button id="fltPro" type="button" onclick="setFilter('pro')">仅 Pro</button>
+        <button id="fltFree" type="button" onclick="setFilter('free')">仅 Free</button>
+      </div>
+    </h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>#</th><th>邮箱</th><th>等级</th><th>入池状态</th><th>有效</th><th>冷却剩余</th><th>注册时间</th></tr>
+        </thead>
+        <tbody id="accTbody"><tr><td colspan="7" class="muted">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const qs = new URLSearchParams(location.search);
+const oauthSession = qs.get('oauth') || '';
+const urlKey = qs.get('key') || '';
+if (urlKey) { try { localStorage.setItem('mistral_pool_key', urlKey); } catch {} }
+function apiHeaders() {
+  const k = urlKey || (function(){ try { return localStorage.getItem('mistral_pool_key') || ''; } catch { return ''; } })();
+  const h = { 'content-type': 'application/json' };
+  if (k) h['authorization'] = 'Bearer ' + k;
+  return h;
+}
+async function api(path, opt) {
+  const res = await fetch(path, { ...(opt || {}), headers: { ...apiHeaders(), ...(opt && opt.headers || {}) } });
+  const text = await res.text();
+  let data = {};
+  try { data = JSON.parse(text || '{}'); } catch { data = { raw: text }; }
+  if (!res.ok) throw new Error(data?.error?.message || ('HTTP ' + res.status));
+  return data;
+}
+function el(id) { return document.getElementById(id); }
+
+let currentFilter = 'all';
+let cachedAccounts = [];
+let activeJobId = null;
+let pollTimer = null;
+let initialEnrolledSnapshot = null;
+
+function syncExhaustUI() {
+  const ex = el('untilExhaust').checked;
+  el('regCount').disabled = ex;
+  el('regMax').disabled = !ex;
+}
+syncExhaustUI();
+
+if (oauthSession) {
+  el('oauthBanner').classList.add('show');
+}
+
+function setFilter(f) {
+  currentFilter = f;
+  el('fltAll').classList.toggle('active', f === 'all');
+  el('fltPro').classList.toggle('active', f === 'pro');
+  el('fltFree').classList.toggle('active', f === 'free');
+  renderAccounts();
+}
+
+function renderAccounts() {
+  const rows = cachedAccounts.filter((r) => {
+    if (currentFilter === 'pro') return r.pro;
+    if (currentFilter === 'free') return !r.pro;
+    return true;
+  });
+  const tb = el('accTbody');
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="7" class="muted">暂无符合条件的账号</td></tr>';
+    return;
+  }
+  tb.innerHTML = rows.map((r, i) => {
+    const tier = r.pro ? '<span class="badge badge-pro">Pro</span>' : '<span class="badge badge-free">Free</span>';
+    const inP = r.inPool ? '<span class="badge badge-ok">在线</span>' : '<span class="badge badge-warn">未入池</span>';
+    const val = r.valid && !r.authFailed ? '<span class="badge badge-ok">有效</span>' : '<span class="badge badge-err">失效</span>';
+    const blk = r.blockedFor > 0 ? (r.blockedFor + 's') : '-';
+    const ts = r.registeredAt ? String(r.registeredAt).replace('T', ' ').slice(0, 19) : '-';
+    return '<tr><td>' + (i + 1) + '</td><td>' + esc(r.email) + '</td><td>' + tier + '</td><td>' + inP + '</td><td>' + val + '</td><td>' + blk + '</td><td>' + esc(ts) + '</td></tr>';
+  }).join('');
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+async function refreshStatus() {
+  try {
+    const [pool, acc] = await Promise.all([api('/admin/pool'), api('/admin/accounts')]);
+    el('healthBadge').textContent = '反代在线 · ' + pool.total + ' 账号';
+    el('healthBadge').className = 'badge badge-ok';
+    el('stTotal').textContent = pool.available + ' / ' + pool.total;
+    el('stPro').textContent = pool.proAvailable + ' / ' + pool.proCount;
+    el('stFree').textContent = pool.freeAvailable + ' / ' + pool.freeCount;
+    const isRR = pool.poolStrategy === 'round-robin';
+    el('stStrat').textContent = isRR ? 'Pro + Free 混合轮询（全部账号均参与反代）' : 'Pro 优先，全部冷却后切换 Free';
+    el('stratRR').classList.toggle('active', isRR);
+    el('stratPF').classList.toggle('active', !isRR);
+    cachedAccounts = acc.accounts || [];
+    if (initialEnrolledSnapshot == null) initialEnrolledSnapshot = acc.accounts?.length || 0;
+    renderAccounts();
+  } catch (e) {
+    el('healthBadge').textContent = '连接失败: ' + e.message;
+    el('healthBadge').className = 'badge badge-err';
+  }
+}
+
+async function setStrategy(strategy) {
+  try {
+    await api('/admin/strategy', { method: 'POST', body: JSON.stringify({ strategy }) });
+    await refreshStatus();
+  } catch (e) {
+    alert('切换策略失败: ' + e.message);
+  }
+}
+
+async function reloadPool() {
+  try {
+    await api('/admin/reload', { method: 'POST', body: '{}' });
+    await refreshStatus();
+  } catch (e) {
+    alert('刷新失败: ' + e.message);
+  }
+}
+
+async function loadTokens() {
+  try {
+    const d = await api('/admin/tokens');
+    el('tokensText').value = d.content || '';
+    el('tokenCountBadge').textContent = (d.count || 0) + ' 个';
+    el('tokenPathHint').textContent = '文件: ' + d.file + '（每行 1 个 肥猫猫 Token；不填则使用游客邮箱）';
+  } catch {}
+}
+
+async function saveTokens() {
+  try {
+    const d = await api('/admin/tokens', { method: 'POST', body: JSON.stringify({ content: el('tokensText').value }) });
+    el('tokenCountBadge').textContent = d.count + ' 个';
+    el('tokensToast').textContent = '已保存 ' + d.count + ' 个 Token 到 ' + d.file;
+    el('tokensToast').style.color = 'var(--ok)';
+  } catch (e) {
+    el('tokensToast').textContent = '保存失败: ' + e.message;
+    el('tokensToast').style.color = 'var(--err)';
+  }
+}
+
+async function testTokens(checkGuest) {
+  el('tokensToast').textContent = '正在检测肥猫猫 Token 与游客接口...';
+  el('tokensToast').style.color = 'var(--muted)';
+  try {
+    const r = await api('/admin/tokens/test', {
+      method: 'POST',
+      body: JSON.stringify({ content: el('tokensText').value, checkGuest: !!checkGuest }),
+    });
+    const lines = [];
+    if (r.totalTokens === 0) lines.push('当前未填 Token，将使用游客通道。');
+    for (const t of (r.tokens || [])) {
+      lines.push((t.ok ? '✅ ' : '❌ ') + t.tokenMasked + ': ' + t.message);
+    }
+    if (r.guest) {
+      lines.push((r.guest.ok ? '✅ 游客接口: ' : '❌ 游客接口: ') + r.guest.message);
+    }
+    el('tokensProbeOut').innerHTML = lines.map(esc).join('<br/>');
+    el('tokensToast').textContent = '检测完成（有效 Token ' + r.validTokens + '/' + r.totalTokens + '）';
+    el('tokensToast').style.color = 'var(--ok)';
+  } catch (e) {
+    el('tokensToast').textContent = '检测失败: ' + e.message;
+    el('tokensToast').style.color = 'var(--err)';
+  }
+}
+
+async function loadCards() {
+  try {
+    const d = await api('/admin/cards');
+    el('cardsText').value = d.content || '';
+    el('cardsCountBadge').textContent = d.availableCount + ' 张可用（已用 ' + d.usedCount + '）';
+    el('cardsPathHint').textContent = '文件: ' + d.file + '（格式: 卡号|MM|YYYY|CVC，用于升 Pro）';
+  } catch {}
+}
+
+async function saveCards() {
+  try {
+    const d = await api('/admin/cards', { method: 'POST', body: JSON.stringify({ content: el('cardsText').value }) });
+    el('cardsCountBadge').textContent = d.availableCount + ' 张可用（已用 ' + d.usedCount + '）';
+    el('cardsToast').textContent = '已保存卡池（有效未用 ' + d.availableCount + ' 张）';
+    el('cardsToast').style.color = 'var(--ok)';
+  } catch (e) {
+    el('cardsToast').textContent = '保存失败: ' + e.message;
+    el('cardsToast').style.color = 'var(--err)';
+  }
+}
+
+function renderJob(j) {
+  if (!j) return;
+  const stMap = { running: ['运行中', 'badge-warn'], completed: ['已完成', 'badge-ok'], stopped: ['已停止', 'badge-warn'], failed: ['失败', 'badge-err'] };
+  const [stTxt, stCls] = stMap[j.status] || [j.status, ''];
+  el('jobBadge').textContent = stTxt;
+  el('jobBadge').className = 'badge ' + stCls;
+  el('btnStartReg').disabled = j.status === 'running';
+  el('btnStopReg').disabled = j.status !== 'running';
+
+  const targetTxt = j.untilMailboxExhausted ? '直到邮箱耗尽' : (j.count + ' 个');
+  el('jobCounters').textContent = '目标: ' + targetTxt + ' · 已处理 ' + j.completed + ' · 入池 ' + j.enrolled + '（Pro ' + j.pro + ' / Free ' + j.free + '）· 失败 ' + j.failed;
+
+  let pct = 0;
+  if (j.status === 'completed' || j.status === 'stopped') pct = 100;
+  else if (j.untilMailboxExhausted) pct = Math.min(92, (j.enrolled + 1) * 8);
+  else pct = j.count > 0 ? Math.min(100, Math.round((j.completed / j.count) * 100)) : 0;
+  el('jobBar').style.width = pct + '%';
+
+  if (j.stopReason) {
+    el('jobStopReason').textContent = (j.stoppedByMailboxExhausted ? '⚠️ ' : 'ℹ️ ') + j.stopReason;
+    el('jobStopReason').style.color = j.stoppedByMailboxExhausted ? 'var(--warn)' : 'var(--ok)';
+  } else if (j.error) {
+    el('jobStopReason').textContent = '❌ ' + j.error;
+    el('jobStopReason').style.color = 'var(--err)';
+  } else {
+    el('jobStopReason').textContent = '';
+  }
+
+  const box = el('jobLogs');
+  box.textContent = (j.logs && j.logs.length) ? j.logs.join('\\n') : '等待日志输出...';
+  box.scrollTop = box.scrollHeight;
+
+  if (oauthSession && el('autoFinishOauth').checked && j.enrolled > 0) {
+    el('autoFinishOauth').checked = false;
+    completeOauth();
+  }
+}
+
+async function pollJob() {
+  if (!activeJobId) return;
+  try {
+    const j = await api('/admin/register/' + encodeURIComponent(activeJobId));
+    renderJob(j);
+    await refreshStatus();
+    if (j.status !== 'running') {
+      clearInterval(pollTimer);
+      pollTimer = null;
+      await loadCards();
+    }
+  } catch {}
+}
+
+function beginPolling(id) {
+  activeJobId = id;
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(pollJob, 800);
+  pollJob();
+}
+
+async function startReg() {
+  try {
+    // 若用户刚编辑了 Token/卡池但忘了点保存，自动同步写入
+    await api('/admin/tokens', { method: 'POST', body: JSON.stringify({ content: el('tokensText').value }) });
+    await api('/admin/cards', { method: 'POST', body: JSON.stringify({ content: el('cardsText').value }) });
+    const exhaust = el('untilExhaust').checked;
+    const payload = {
+      async: true,
+      mode: el('regMode').value,
+      untilMailboxExhausted: exhaust,
+      maxCount: Number(el('regMax').value) || 100,
+      count: exhaust ? 0 : (Number(el('regCount').value) || 1),
+      concurrency: Number(el('regConc').value) || 2,
+      proxy: el('regProxy').value.trim() || null,
+      promoCode: el('regPromo').value.trim() || 'MISTRALVIBE',
+      forceGuest: el('forceGuest').checked,
+    };
+    el('jobLogs').textContent = '正在启动注册任务...';
+    const res = await api('/admin/register', { method: 'POST', body: JSON.stringify(payload) });
+    renderJob(res.job);
+    beginPolling(res.job.id);
+  } catch (e) {
+    alert('启动注册失败: ' + e.message);
+  }
+}
+
+async function upgradeFree() {
+  try {
+    await api('/admin/cards', { method: 'POST', body: JSON.stringify({ content: el('cardsText').value }) });
+    const res = await api('/admin/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        async: true,
+        upgradeExisting: true,
+        concurrency: Number(el('regConc').value) || 2,
+        proxy: el('regProxy').value.trim() || null,
+        promoCode: el('regPromo').value.trim() || 'MISTRALVIBE',
+      }),
+    });
+    renderJob(res.job);
+    beginPolling(res.job.id);
+  } catch (e) {
+    alert('启动升级失败: ' + e.message);
+  }
+}
+
+async function stopReg() {
+  if (!activeJobId) return;
+  try {
+    const res = await api('/admin/register/' + encodeURIComponent(activeJobId) + '/stop', { method: 'POST', body: '{}' });
+    renderJob(res.job || res);
+  } catch (e) {
+    alert('停止失败: ' + e.message);
+  }
+}
+
+async function completeOauth() {
+  if (!oauthSession) return;
+  try {
+    const r = await api('/admin/oauth-complete', { method: 'POST', body: JSON.stringify({ session: oauthSession }) });
+    el('btnFinishOauth').textContent = '已接入 Magpie (' + (r.email || 'OK') + ')';
+    el('btnFinishOauth').disabled = true;
+    el('oauthBanner').style.background = 'var(--ok-soft)';
+    el('oauthBanner').style.borderColor = '#bbf7d0';
+  } catch (e) {
+    alert('完成绑定失败: ' + e.message);
+  }
+}
+
+async function init() {
+  await Promise.all([refreshStatus(), loadTokens(), loadCards()]);
+  try {
+    const jList = await api('/admin/register');
+    const latest = (jList.jobs || [])[0];
+    if (latest) {
+      renderJob(latest);
+      if (latest.status === 'running') beginPolling(latest.id);
+    }
+  } catch {}
+}
+init();
+</script>
+</body>
+</html>`;
+}

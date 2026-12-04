@@ -1,0 +1,1624 @@
+/**
+ * pool-engine.mjs — Mistral 账号池调度、会话管理、工具兼容与 OpenAI 协议服务核心
+ *
+ * 同时驱动两个入口:
+ *   1. 本地 HTTP 反代服务（reverse_proxy.mjs / src/proxy-server.mjs）
+ *   2. Magpie 直连模式插件内 fetch（无需独立端口，走虚拟基址）
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, existsSync, statSync, unlinkSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import {
+  newChat,
+  sendChat,
+  foldStream,
+  buildModelConfig,
+  setClientProfile,
+  getClientProfile,
+  resolveMessageFiles,
+  setChatProxy,
+} from './mistral-api.mjs';
+import { batchRegister, upgradeExistingAccounts } from './registrar.mjs';
+import { loadTokensFile, saveTokensFile, testFeimaoTokens } from './mailbox.mjs';
+import { inspectCardPool, saveCardsFile, loadAccountsFile } from './account-store.mjs';
+import { renderPanelHtml } from './panel-html.mjs';
+import {
+  contentToText,
+  formatResponseFormatDirective,
+  buildToolsPlan,
+  extractToolCalls,
+  tipHashOf,
+  dropEchoIfOurs,
+  makeCollector,
+  liveSendWithNudge,
+  sendPlanTurn,
+  resolveToolOutput,
+} from './tools-bridge.mjs';
+
+export const DEFAULT_MODEL_IDS = [
+  'mistral-large-4-0',
+  'mistral-medium-latest',
+  'zai-glm-5-3',
+  'zai-glm-5-3-flash',
+  'deepseek-v4.1-flash',
+];
+
+export const DEFAULT_MODELS_META = {
+  'mistral-large-4-0': { name: 'Mistral Large 4.0（Le Chat 反代）', limit: { context: 262144, output: 32768 } },
+  'mistral-medium-latest': { name: 'Mistral Medium（Le Chat 反代）', limit: { context: 131072, output: 16384 } },
+  'zai-glm-5-3': { name: 'GLM-5.3（Le Chat 反代）', limit: { context: 204800, output: 32768 } },
+  'zai-glm-5-3-flash': { name: 'GLM-5.3 Flash（Le Chat 反代）', limit: { context: 204800, output: 32768 } },
+  'deepseek-v4.1-flash': { name: 'DeepSeek V4.1 Flash（Le Chat 反代）', limit: { context: 131072, output: 32768 } },
+};
+
+const USAGE_MAX_RECORDS = 5000;
+
+export function cookieOf(cfg) {
+  const cookies = cfg?.session?.cookies || {};
+  return Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+export function normalizeCookieInput(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.includes('=')) return s;
+  // 支持用户只粘贴裸 cookie 值（无 cookie 名）时兼容补齐？通常 Mistral ory_session_* 名含后缀，原样返回提示格式
+  return s;
+}
+
+export function convKey(messages, explicit) {
+  if (explicit) return String(explicit);
+  const firstUser = messages.find((m) => m?.role === 'user');
+  const txt = typeof firstUser?.content === 'string'
+    ? firstUser.content
+    : JSON.stringify(firstUser?.content ?? '');
+  return createHash('sha1').update(txt).digest('hex');
+}
+
+/** 单轮首问判断：无历史 assistant/tool 且无显式 conversationId 时，不复用旧对话缓存（避免“你好”等撞车重放） */
+export function isFreshSingleTurn(messages, explicitConvId) {
+  if (explicitConvId) return false;
+  const hasHistory = messages.some((m) => m?.role === 'assistant' || m?.role === 'tool' || m?.role === 'function');
+  if (hasHistory) return false;
+  const userCount = messages.filter((m) => m?.role === 'user').length;
+  return userCount <= 1;
+}
+
+const estTokens = (chars) => Math.max(0, Math.ceil((chars || 0) / 4));
+const sse = (obj) => `data: ${JSON.stringify(obj)}\n\n`;
+
+export function normalizeStop(stop) {
+  if (typeof stop === 'string') return stop ? [stop] : [];
+  if (Array.isArray(stop)) {
+    const out = [];
+    for (const s of stop) {
+      if (typeof s === 'string' && s && !out.includes(s)) out.push(s);
+      if (out.length >= 4) break;
+    }
+    return out;
+  }
+  return [];
+}
+
+export function applyOutputConstraints(text, { stop = [], maxTokens = 0 } = {}) {
+  let out = String(text || '');
+  let finishReason = 'stop';
+  if (stop.length) {
+    let minIdx = -1;
+    for (const s of stop) {
+      const idx = out.indexOf(s);
+      if (idx >= 0 && (minIdx < 0 || idx < minIdx)) minIdx = idx;
+    }
+    if (minIdx >= 0) out = out.slice(0, minIdx);
+  }
+  const maxChars = maxTokens > 0 ? maxTokens * 4 : 0;
+  if (maxChars > 0 && out.length > maxChars) {
+    out = out.slice(0, maxChars);
+    finishReason = 'length';
+  }
+  return { text: out, finishReason };
+}
+
+export function createStreamConstraintFilter({ stop = [], maxTokens = 0 } = {}) {
+  const maxHold = stop.length ? Math.max(...stop.map((s) => s.length)) - 1 : 0;
+  const maxChars = maxTokens > 0 ? maxTokens * 4 : 0;
+  let buf = '';
+  let emittedChars = 0;
+  let stopped = false;
+  let finishReason = 'stop';
+
+  function clampMax(s) {
+    if (maxChars <= 0 || emittedChars + s.length <= maxChars) return { chunk: s, hitMax: false };
+    const allow = Math.max(0, maxChars - emittedChars);
+    return { chunk: s.slice(0, allow), hitMax: true };
+  }
+
+  return {
+    push(delta) {
+      if (stopped || !delta) return '';
+      buf += delta;
+      if (stop.length) {
+        let minIdx = -1;
+        for (const s of stop) {
+          const idx = buf.indexOf(s);
+          if (idx >= 0 && (minIdx < 0 || idx < minIdx)) minIdx = idx;
+        }
+        if (minIdx >= 0) {
+          const { chunk, hitMax } = clampMax(buf.slice(0, minIdx));
+          buf = '';
+          stopped = true;
+          finishReason = hitMax ? 'length' : 'stop';
+          emittedChars += chunk.length;
+          return chunk;
+        }
+      }
+      const safeEnd = maxHold > 0 ? Math.max(0, buf.length - maxHold) : buf.length;
+      if (safeEnd <= 0) return '';
+      const raw = buf.slice(0, safeEnd);
+      buf = buf.slice(safeEnd);
+      const { chunk, hitMax } = clampMax(raw);
+      emittedChars += chunk.length;
+      if (hitMax) {
+        stopped = true;
+        finishReason = 'length';
+        buf = '';
+      }
+      return chunk;
+    },
+    flush() {
+      if (stopped || !buf) return '';
+      let raw = buf;
+      buf = '';
+      if (stop.length) {
+        let minIdx = -1;
+        for (const s of stop) {
+          const idx = raw.indexOf(s);
+          if (idx >= 0 && (minIdx < 0 || idx < minIdx)) minIdx = idx;
+        }
+        if (minIdx >= 0) raw = raw.slice(0, minIdx);
+      }
+      const { chunk, hitMax } = clampMax(raw);
+      emittedChars += chunk.length;
+      if (hitMax) finishReason = 'length';
+      stopped = true;
+      return chunk;
+    },
+    reason: () => finishReason,
+  };
+}
+
+function completionChunk(model, delta, finish = null, id) {
+  return {
+    id,
+    object: 'chat.completion.chunk',
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  };
+}
+
+export function createPoolEngine(options = {}) {
+  const configFile = options.configFile || null;
+  const accountsFile = options.accountsFile || null;
+  const keyFile = options.keyFile || null;
+  const profileFile = options.profileFile || null;
+  const usageFile = options.usageFile || null;
+  const baseDir = accountsFile ? dirname(resolve(accountsFile)) : (configFile ? dirname(resolve(configFile)) : null);
+  const tokensFile = options.tokensFile || (baseDir ? join(baseDir, 'feimao_tokens.txt') : null);
+  const mailStateFile = options.mailStateFile || (baseDir ? join(baseDir, 'feimao_tokens_state.json') : null);
+  const cookiesDir = options.cookiesDir || (baseDir ? join(baseDir, 'cookies') : null);
+  const cardsFile = options.cardsFile || null;
+  const strategyFile = options.strategyFile || (baseDir ? join(baseDir, 'pool_strategy.txt') : null);
+  const regDefaults = options.registrationDefaults || {};
+  const proOnly = !!options.proOnly;
+  const readStrategyFile = () => {
+    if (!strategyFile || !existsSync(strategyFile)) return null;
+    try {
+      const s = readFileSync(strategyFile, 'utf8').trim();
+      return s === 'round-robin' || s === 'pro-first' ? s : null;
+    } catch { return null; }
+  };
+  let poolStrategy = (options.poolStrategy === 'round-robin' || options.poolStrategy === 'pro-first')
+    ? options.poolStrategy
+    : (readStrategyFile() || (options.defaultStrategy === 'round-robin' ? 'round-robin' : 'pro-first'));
+  const exposeReasoning = !!options.exposeReasoning;
+  const apiKeyArg = options.apiKey || null;
+  const defaultProxy = options.proxy || undefined;
+  if (defaultProxy) setChatProxy(defaultProxy);
+
+  const pool = [];
+  let allAccounts = {};
+  let apiKey = apiKeyArg;
+  let rrCursor = 0;
+
+  const conversations = new Map();
+  const regJobs = new Map();
+  const oauthSessions = new Map();
+  const usageSeenChars = new Map();
+  let usageLog = [];
+  let usageDirty = false;
+
+  if (usageFile) {
+    try {
+      const j = JSON.parse(readFileSync(usageFile, 'utf8'));
+      if (Array.isArray(j.records)) usageLog = j.records;
+    } catch { /* ignore */ }
+  }
+
+  const mtimeOf = (f) => { try { return f && existsSync(f) ? statSync(f).mtimeMs : 0; } catch { return 0; } };
+
+  function loadKeyFile() {
+    if (!keyFile) return null;
+    try { return readFileSync(keyFile, 'utf8').trim() || null; } catch { return null; }
+  }
+
+  function refreshKey(reason = '') {
+    if (apiKeyArg) return apiKey;
+    const k = loadKeyFile();
+    if (k !== apiKey) {
+      apiKey = k;
+      if (reason) console.log(`[ApiKey] ${reason}: ${apiKey ? '已生效（proxy_key.txt）' : '未设置（/v1/* 不校验）'}`);
+    }
+    return apiKey;
+  }
+
+  function refreshProfile(reason = '') {
+    if (!profileFile) return getClientProfile();
+    let p = 'web';
+    try { p = readFileSync(profileFile, 'utf8').trim() === 'desktop' ? 'desktop' : 'web'; } catch {}
+    setClientProfile(p);
+    if (reason && reason !== '启动') {
+      console.log(`[客户端形态] ${reason}: ${p === 'desktop' ? 'UA 带 LeChat-Desktop 标记' : 'UA 为 web 形态'}`);
+    }
+    return p;
+  }
+
+  function setProfile(profile) {
+    const p = profile === 'desktop' ? 'desktop' : 'web';
+    setClientProfile(p);
+    if (profileFile) {
+      try { writeFileSync(profileFile, `${p}\n`); } catch {}
+    }
+    return p;
+  }
+
+  function setStrategy(strategy) {
+    poolStrategy = strategy === 'round-robin' ? 'round-robin' : 'pro-first';
+    if (strategyFile) {
+      try { writeFileSync(strategyFile, `${poolStrategy}\n`); } catch {}
+    }
+    return poolStrategy;
+  }
+
+  /** 直接注入内存账号列表（用于插件直连模式，无需磁盘 accounts.json） */
+  function setStaticAccounts(list) {
+    const prev = new Map(pool.map((a) => [a.cookie, a]));
+    const next = [];
+    const seen = new Set();
+    for (const item of list || []) {
+      const cookie = String(item?.cookie || '').trim();
+      if (!cookie || seen.has(cookie)) continue;
+      seen.add(cookie);
+      const old = prev.get(cookie);
+      next.push(old
+        ? Object.assign(old, { email: item.email || old.email, pro: !!item.pro, authFailed: false })
+        : { email: item.email || `acct${next.length + 1}`, cookie, blockedUntil: 0, pro: !!item.pro, authFailed: false });
+    }
+    pool.length = 0;
+    pool.push(...next);
+    return pool.length;
+  }
+
+  function reloadPool(reason = '刷新') {
+    if (!accountsFile && !configFile) return pool.length;
+    let accounts = {};
+    if (accountsFile && existsSync(accountsFile)) {
+      try { accounts = JSON.parse(readFileSync(accountsFile, 'utf8')); }
+      catch (e) { console.log(`[警告] 读取 ${accountsFile} 失败: ${e.message}`); return pool.length; }
+    }
+    allAccounts = accounts;
+
+    const entries = [];
+    if (configFile && existsSync(configFile)) {
+      try {
+        const cfg = JSON.parse(readFileSync(configFile, 'utf8'));
+        const cfgEmail = cfg.email || cfg.session?.user?.email || configFile.replace(/\.json$/i, '');
+        const meta = allAccounts[cfgEmail];
+        const cfgPro = meta?.pro === true;
+        if (meta?.valid !== false && (!proOnly || cfgPro)) {
+          entries.push([cfgEmail, cookieOf(cfg), cfgPro]);
+        }
+      } catch (e) {
+        console.log(`[警告] 读取配置 ${configFile} 失败: ${e.message}`);
+      }
+    }
+    let proSkipped = 0;
+    let invalidSkipped = 0;
+    for (const [email, acc] of Object.entries(allAccounts)) {
+      if (acc?.valid === false) { invalidSkipped++; continue; }
+      const pro = acc?.pro === true;
+      if (proOnly && !pro) { proSkipped++; continue; }
+      entries.push([email, cookieOf(acc), pro]);
+    }
+
+    const prev = new Map(pool.map((a) => [a.cookie, a]));
+    const next = [];
+    const seen = new Set();
+    const forceReset = reason === '手动刷新';
+    for (const [email, cookie, pro] of entries) {
+      if (!cookie || seen.has(cookie)) continue;
+      seen.add(cookie);
+      const old = prev.get(cookie);
+      next.push(old
+        ? Object.assign(old, { email: email || old.email, pro, authFailed: false, blockedUntil: forceReset ? 0 : old.blockedUntil })
+        : { email: email || `acct${next.length + 1}`, cookie, blockedUntil: 0, pro, authFailed: false });
+    }
+    const added = next.filter((a) => !prev.has(a.cookie)).length;
+    const removed = pool.length + added - next.length;
+    pool.length = 0;
+    pool.push(...next);
+    if (added || removed) {
+      const proN = next.filter((a) => a.pro === true).length;
+      const stratDesc = poolStrategy === 'round-robin' ? 'Pro + Free 混合轮询' : 'Pro 优先轮换，Free 兜底';
+      console.log(`[池] ${reason}: 新增 ${added} / 移除 ${removed}，当前 ${pool.length} 个`
+        + `（Pro ${proN} / Free ${pool.length - proN}，调度: ${stratDesc}）`
+        + (invalidSkipped ? `；跳过 ${invalidSkipped} 个失效账号` : '')
+        + (proOnly ? `；--pro-only 跳过 ${proSkipped} 个非 Pro 账号` : ''));
+    }
+    return pool.length;
+  }
+
+  let poolMtime = Math.max(mtimeOf(accountsFile), mtimeOf(configFile), mtimeOf(keyFile), mtimeOf(profileFile));
+  let prevKeyMtime = mtimeOf(keyFile);
+  let prevProfileMtime = mtimeOf(profileFile);
+  if (Array.isArray(options.staticAccounts)) {
+    setStaticAccounts(options.staticAccounts);
+  } else {
+    reloadPool('启动');
+    if (!apiKeyArg) apiKey = loadKeyFile();
+    refreshProfile('启动');
+  }
+
+  let watchTimers = [];
+  function startBackgroundLoops() {
+    if (watchTimers.length) return;
+    if (accountsFile || configFile || keyFile || profileFile) {
+      const t1 = setInterval(() => {
+        const curKeyMtime = mtimeOf(keyFile);
+        const curProfileMtime = mtimeOf(profileFile);
+        const m = Math.max(mtimeOf(accountsFile), mtimeOf(configFile), curKeyMtime, curProfileMtime);
+        if (m !== poolMtime || curKeyMtime !== prevKeyMtime || curProfileMtime !== prevProfileMtime) {
+          const keyChanged = curKeyMtime !== prevKeyMtime;
+          const profileChanged = curProfileMtime !== prevProfileMtime;
+          poolMtime = m;
+          prevKeyMtime = curKeyMtime;
+          prevProfileMtime = curProfileMtime;
+          reloadPool('账号库变更');
+          if (keyChanged) refreshKey('文件变更');
+          if (profileChanged) refreshProfile('文件变更');
+        }
+      }, 2500);
+      t1.unref?.();
+      watchTimers.push(t1);
+    }
+    if (usageFile) {
+      const t2 = setInterval(() => {
+        if (!usageDirty) return;
+        usageDirty = false;
+        try {
+          const tmp = `${usageFile}.tmp.${process.pid}`;
+          writeFileSync(tmp, JSON.stringify({ records: usageLog }));
+          writeFileSync(usageFile, readFileSync(tmp, 'utf8'));
+          try { unlinkSync(tmp); } catch {}
+        } catch { usageDirty = true; }
+      }, 5000);
+      t2.unref?.();
+      watchTimers.push(t2);
+    }
+  }
+
+  function stopBackgroundLoops() {
+    for (const t of watchTimers) clearInterval(t);
+    watchTimers = [];
+  }
+
+  function pickAccount(prefer, excludeEmails = null) {
+    const now = Date.now();
+    if (prefer && !prefer.authFailed && prefer.blockedUntil <= now && !excludeEmails?.has(prefer.email)) {
+      return prefer;
+    }
+    if (poolStrategy === 'round-robin') {
+      const group = pool.filter((a) => !a.authFailed && a.blockedUntil <= now && !excludeEmails?.has(a.email));
+      if (!group.length) return null;
+      const acc = group[rrCursor % group.length];
+      rrCursor++;
+      return acc;
+    }
+    for (const wantPro of [true, false]) {
+      const group = pool.filter((a) => a.pro === wantPro && !a.authFailed && a.blockedUntil <= now && !excludeEmails?.has(a.email));
+      if (!group.length) continue;
+      const acc = group[rrCursor % group.length];
+      rrCursor++;
+      return acc;
+    }
+    return null;
+  }
+
+  function blockAccount(acc, retryAfter, reason = '限速') {
+    const secs = retryAfter > 0 ? retryAfter : 300;
+    acc.blockedUntil = Date.now() + secs * 1000;
+    console.log(`[${reason}] 账号 ${acc.email} 冷却 ${secs}s（切换下一账号）`);
+  }
+
+  function blockedCount() {
+    const now = Date.now();
+    return pool.filter((a) => a.authFailed || a.blockedUntil > now).length;
+  }
+
+  function recordUsage(rec) {
+    usageLog.push(rec);
+    if (usageLog.length > USAGE_MAX_RECORDS) usageLog.splice(0, usageLog.length - USAGE_MAX_RECORDS);
+    usageDirty = true;
+  }
+
+  function usageStats() {
+    const agg = () => ({
+      requests: 0, ok: 0, errors: 0,
+      promptChars: 0, completionChars: 0, reasoningChars: 0, newInputChars: 0,
+      estPromptTokens: 0, estCompletionTokens: 0, estNewInputTokens: 0, estCachedTokens: 0, estReasoningTokens: 0,
+      estTotalTokens: 0, estBilledTokens: 0,
+    });
+    const accOf = (bucket, key) => bucket[key] || (bucket[key] = agg());
+    const add = (t, r) => {
+      t.promptChars += r.promptChars || 0;
+      t.completionChars += r.completionChars || 0;
+      t.reasoningChars += r.reasoningChars || 0;
+      t.newInputChars += r.newInputChars || 0;
+      t.estPromptTokens += r.estPromptTokens || 0;
+      t.estCompletionTokens += r.estCompletionTokens || 0;
+      t.estNewInputTokens += r.estNewInputTokens || 0;
+      t.estCachedTokens += r.estCachedTokens || 0;
+      t.estReasoningTokens += r.estReasoningTokens || 0;
+      t.estTotalTokens += (r.estPromptTokens || 0) + (r.estCompletionTokens || 0);
+      t.estBilledTokens += (r.estNewInputTokens || 0) + (r.estCompletionTokens || 0);
+    };
+    const total = agg();
+    const today = agg();
+    const byAccount = {};
+    const byModel = {};
+    const dayKey = new Date().toISOString().slice(0, 10);
+    for (const r of usageLog) {
+      for (const t of [total, ...(String(r.ts || '').slice(0, 10) === dayKey ? [today] : [])]) {
+        t.requests++;
+        if (r.ok) t.ok++; else t.errors++;
+        add(t, r);
+      }
+      const a = accOf(byAccount, r.account || '未知');
+      a.requests++; if (r.ok) a.ok++; else a.errors++;
+      add(a, r);
+      const mv = accOf(byModel, r.model || '未知');
+      mv.requests++; if (r.ok) mv.ok++; else mv.errors++;
+      add(mv, r);
+    }
+    const now = Date.now();
+    for (const [email, a] of Object.entries(byAccount)) {
+      const meta = allAccounts[email] || null;
+      const poolAcc = pool.find((p) => p.email === email) || null;
+      a.pro = meta?.pro === true || poolAcc?.pro === true;
+      a.blockedFor = poolAcc && poolAcc.blockedUntil > now ? Math.ceil((poolAcc.blockedUntil - now) / 1000) : 0;
+      const b = meta?.budget;
+      a.budget = b ? {
+        remaining: Math.max(0, Number(b.initial_budget || 0) - Number(b.used_budget || 0)),
+        currency: b.currency || 'EUR',
+        resetAt: b.reset_at || null,
+      } : null;
+    }
+    return { total, today, byAccount, byModel, recent: usageLog.slice(-50), records: usageLog.length };
+  }
+
+  function poolStatus() {
+    const now = Date.now();
+    const proCount = pool.filter((a) => a.pro === true).length;
+    const availOf = (pro) => pool.filter((a) => a.pro === pro && !a.authFailed && a.blockedUntil <= now).length;
+    const blk = blockedCount();
+    return {
+      total: pool.length,
+      available: Math.max(0, pool.length - blk),
+      blocked: blk,
+      proOnly,
+      strategy: poolStrategy,
+      poolStrategy,
+      proCount,
+      freeCount: pool.length - proCount,
+      proAvailable: availOf(true),
+      freeAvailable: availOf(false),
+      accounts: pool.map((a) => ({
+        email: a.email,
+        pro: a.pro === true,
+        authFailed: !!a.authFailed,
+        blockedFor: a.blockedUntil > now ? Math.ceil((a.blockedUntil - now) / 1000) : 0,
+      })),
+    };
+  }
+
+  async function executeTurn({ messages, conv, acc, onDelta, onReasoningDelta, m, chatOpts = {} }) {
+    const lastUser = [...messages].reverse().find((m0) => m0?.role === 'user');
+    if (!lastUser) throw new Error('messages 里没有 user 消息');
+    const lastText = contentToText(lastUser.content);
+    const lastContentSig = typeof lastUser.content === 'string'
+      ? lastUser.content
+      : JSON.stringify(lastUser.content ?? '');
+    const sysBase = messages
+      .filter((msg) => msg?.role === 'system' || msg?.role === 'developer')
+      .map((msg) => contentToText(msg.content))
+      .filter(Boolean)
+      .join('\n\n');
+    const sysText = [sysBase, chatOpts.responseFormatDirective].filter(Boolean).join('\n\n');
+    const cookie = acc.cookie;
+    const fileOpts = { signal: chatOpts.signal, proxy: chatOpts.proxy ?? defaultProxy };
+
+    if (!conv) {
+      const firstUser = messages.find((msg) => msg.role === 'user');
+      const firstBase = contentToText(firstUser.content);
+      const firstText = sysText ? `[System Context]\n${sysText}\n\n${firstBase}` : firstBase;
+      const firstFiles = await resolveMessageFiles(cookie, firstUser.content, fileOpts);
+      const created = await newChat(cookie, firstText, {
+        signal: chatOpts.signal,
+        proxy: chatOpts.proxy ?? defaultProxy,
+        ...(firstFiles.length ? { files: firstFiles } : {}),
+      });
+      conv = { chatId: created.chatId, acc };
+      const single = messages.filter((msg) => msg.role === 'user').length === 1;
+
+      if (single) {
+        const col = makeCollector();
+        const evs = [];
+        const t0 = Date.now();
+        await sendChat(cookie, {
+          chatId: conv.chatId,
+          messageInput: firstText,
+          ...(firstFiles.length ? { messageFiles: firstFiles } : {}),
+          mode: 'start',
+          modelConfig: chatOpts.modelConfig,
+          signal: chatOpts.signal,
+          proxy: chatOpts.proxy ?? defaultProxy,
+          onDelta: (e) => {
+            if (m && !m.ttftAt) m.ttftAt = Date.now() - t0;
+            evs.push(e);
+            const d = col.onEvent(e);
+            if (col._lastReasoningDelta && onReasoningDelta) onReasoningDelta(col._lastReasoningDelta);
+            if (d && onDelta) onDelta(d);
+          },
+        });
+        const f = foldStream(evs);
+        const text = col.full || f.assistantText;
+        conv.started = true;
+        conv.lastSentUser = lastText;
+        conv.lastContentSig = lastContentSig;
+        conv.replied = true;
+        conv.lastReply = text;
+        if (m) m.reasoningChars = f.reasoningChars || 0;
+        return { conv, text, reasoningText: col.reasoningFull || f.reasoningText || '' };
+      }
+
+      const userMsgs = messages.filter((msg) => msg.role === 'user');
+      for (let i = 0; i < userMsgs.length - 1; i++) {
+        const rawT = contentToText(userMsgs[i].content);
+        const t = i === 0 && sysText ? `[System Context]\n${sysText}\n\n${rawT}` : rawT;
+        const turnFiles = i === 0 ? firstFiles : await resolveMessageFiles(cookie, userMsgs[i].content, fileOpts);
+        await sendChat(cookie, {
+          chatId: conv.chatId,
+          messageInput: t,
+          ...(turnFiles.length ? { messageFiles: turnFiles } : {}),
+          mode: i === 0 ? 'start' : 'append',
+          modelConfig: chatOpts.modelConfig,
+          signal: chatOpts.signal,
+          proxy: chatOpts.proxy ?? defaultProxy,
+        });
+      }
+      conv.started = true;
+    } else if (conv.lastContentSig === lastContentSig && conv.replied) {
+      return { conv, text: conv.lastReply || '', reasoningText: '', replay: true };
+    }
+
+    const lastFiles = await resolveMessageFiles(cookie, lastUser.content, fileOpts);
+    const col = makeCollector();
+    const evs = [];
+    const t0 = Date.now();
+    await sendChat(cookie, {
+      chatId: conv.chatId,
+      messageInput: lastText,
+      ...(lastFiles.length ? { messageFiles: lastFiles } : {}),
+      mode: conv.started ? 'append' : 'start',
+      modelConfig: chatOpts.modelConfig,
+      signal: chatOpts.signal,
+      proxy: chatOpts.proxy ?? defaultProxy,
+      onDelta: (e) => {
+        if (m && !m.ttftAt) m.ttftAt = Date.now() - t0;
+        evs.push(e);
+        const d = col.onEvent(e);
+        if (col._lastReasoningDelta && onReasoningDelta) onReasoningDelta(col._lastReasoningDelta);
+        if (d && onDelta) onDelta(d);
+      },
+    });
+    conv.started = true;
+    conv.lastSentUser = lastText;
+    conv.lastContentSig = lastContentSig;
+    conv.replied = true;
+    const f = foldStream(evs);
+    const text = col.full || f.assistantText;
+    conv.lastReply = text;
+    if (m) m.reasoningChars = f.reasoningChars || 0;
+    return { conv, text, reasoningText: col.reasoningFull || f.reasoningText || '' };
+  }
+
+  function commitPlanTurn(conv, messages, text, nativeCalls = []) {
+    conv.lastReply = text;
+    conv.lastNativeCalls = nativeCalls;
+    conv.replied = true;
+    conv.tip = { index: messages.length, hash: tipHashOf(messages) };
+    return { conv, text, nativeCalls };
+  }
+
+  async function executeTurnPlanFresh({ plan, messages, acc, m, flat = false, chatOpts = {} }) {
+    const cookie = acc.cookie;
+    const turns = plan.turns;
+    const turnContents = plan.turnContents || [];
+    const reqToolChoice = plan.toolChoice;
+    const requireToolCall = reqToolChoice === 'required' || (reqToolChoice && typeof reqToolChoice === 'object' && reqToolChoice.function?.name);
+    const requiredFnName = (reqToolChoice && typeof reqToolChoice === 'object') ? reqToolChoice.function?.name : null;
+    const fileOpts = { signal: chatOpts.signal, proxy: chatOpts.proxy ?? defaultProxy };
+
+    if (flat && turns.length > 1) {
+      const transcript = turns.join('\n\n===== 对话轮次分隔 =====\n\n');
+      const flatParts = turnContents.flatMap((c) => (Array.isArray(c) ? c : []));
+      const flatFiles = flatParts.length ? await resolveMessageFiles(cookie, flatParts, fileOpts) : [];
+      const created = await newChat(cookie, transcript, {
+        signal: chatOpts.signal,
+        proxy: chatOpts.proxy ?? defaultProxy,
+        ...(flatFiles.length ? { files: flatFiles } : {}),
+      });
+      const conv = { chatId: created.chatId, acc };
+      const r = await liveSendWithNudge(cookie, conv, transcript, m, {
+        canNudgeFabrication: false,
+        requireToolCall,
+        requiredFnName,
+        chatOpts,
+        messageFiles: flatFiles,
+      });
+      return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls), reasoningText: r.reasoningText || '' };
+    }
+
+    const turn0Files = await resolveMessageFiles(cookie, turnContents[0], fileOpts);
+    const created = await newChat(cookie, turns[0], {
+      signal: chatOpts.signal,
+      proxy: chatOpts.proxy ?? defaultProxy,
+      ...(turn0Files.length ? { files: turn0Files } : {}),
+    });
+    const conv = { chatId: created.chatId, acc };
+    let lastTurnFiles = turn0Files;
+    if (turns.length > 1) {
+      await sendPlanTurn(cookie, conv, turns[0], null, chatOpts, turn0Files);
+      for (let i = 1; i < turns.length - 1; i++) {
+        const tiFiles = await resolveMessageFiles(cookie, turnContents[i], fileOpts);
+        await sendPlanTurn(cookie, conv, turns[i], null, chatOpts, tiFiles);
+      }
+      lastTurnFiles = await resolveMessageFiles(cookie, turnContents[turns.length - 1], fileOpts);
+    }
+    const r = await liveSendWithNudge(cookie, conv, turns[turns.length - 1], m, {
+      canNudgeFabrication: plan.hasSpec && plan.turns.length === 1,
+      requireToolCall,
+      requiredFnName,
+      chatOpts,
+      messageFiles: lastTurnFiles,
+    });
+    return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls), reasoningText: r.reasoningText || '' };
+  }
+
+  async function executeTurnPlan({ plan, messages, conv, acc, m, chatOpts = {} }) {
+    const reqToolChoice = plan.toolChoice;
+    const requireToolCall = reqToolChoice === 'required' || (reqToolChoice && typeof reqToolChoice === 'object' && reqToolChoice.function?.name);
+    const requiredFnName = (reqToolChoice && typeof reqToolChoice === 'object') ? reqToolChoice.function?.name : null;
+    const fileOpts = { signal: chatOpts.signal, proxy: chatOpts.proxy ?? defaultProxy };
+
+    if (conv?.tip) {
+      const tip = conv.tip;
+      const cut = Math.min(tip.index, messages.length);
+      if (cut > 0 && tipHashOf(messages, cut) === tip.hash) {
+        if (cut === messages.length) {
+          return { conv, text: conv.lastReply || '', nativeCalls: conv.lastNativeCalls || [], reasoningText: '', replay: true };
+        }
+        const suffix = messages.slice(tip.index);
+        dropEchoIfOurs(conv, suffix);
+        if (conv.lastNativeCalls?.length) {
+          return executeTurnPlanFresh({ plan, messages, acc, m, flat: true, chatOpts });
+        }
+        const p2 = buildToolsPlan(suffix, { tool_choice: plan.toolChoice, parallel_tool_calls: plan.parallelToolCalls, response_format: plan.responseFormat }, { requireUser: false });
+        if (p2 && p2.turns.length === 1) {
+          const p2Files = await resolveMessageFiles(acc.cookie, p2.turnContents?.[0], fileOpts);
+          const r = await liveSendWithNudge(acc.cookie, conv, p2.turns[0], m, {
+            canNudgeFabrication: !p2.turns[0].includes('[tool_result'),
+            requireToolCall,
+            requiredFnName,
+            chatOpts,
+            messageFiles: p2Files,
+          });
+          return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls), reasoningText: r.reasoningText || '' };
+        }
+        if (!p2) {
+          return { conv, text: conv.lastReply || '', nativeCalls: conv.lastNativeCalls || [], reasoningText: '', replay: true };
+        }
+      }
+    }
+    return executeTurnPlanFresh({ plan, messages, acc, m, chatOpts });
+  }
+
+  async function runTurn({ messages, convId, plan = null, onDelta, onReasoningDelta, chatOpts = {}, hasSentOutput = () => false }) {
+    if (!messages.some((m0) => m0?.role === 'user')) {
+      const err = new Error('messages 里没有 user 消息');
+      err.status = 400;
+      throw err;
+    }
+
+    const key = convKey(messages, convId);
+    const freshSingle = isFreshSingleTurn(messages, convId);
+    let conv = freshSingle ? null : conversations.get(key);
+    if (plan && conv && !conv.tip) {
+      conversations.delete(key);
+      conv = null;
+    }
+
+    const promptChars = messages.reduce((s, m0) => s + contentToText(m0?.content).length, 0);
+    const prevSeen = freshSingle ? null : usageSeenChars.get(key);
+    const newInputChars = prevSeen == null || promptChars <= prevSeen ? promptChars : promptChars - prevSeen;
+    const cachedChars = Math.max(0, promptChars - newInputChars);
+
+    const tried = new Set();
+    const maxAttempts = Math.min(Math.max(pool.length, 1), 6);
+    let lastError = null;
+    const isNativeFollowUp = !!(conv?.lastNativeCalls?.length);
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const acc = attempt === 0 && conv?.acc && !conv.acc.authFailed && conv.acc.blockedUntil <= Date.now()
+        ? conv.acc
+        : pickAccount(attempt === 0 ? conv?.acc : null, tried);
+      if (!acc) {
+        if (lastError) throw lastError;
+        const futureBlocks = pool.filter((a) => !a.authFailed && a.blockedUntil > Date.now()).map((a) => a.blockedUntil);
+        const waitMs = futureBlocks.length ? Math.max(...futureBlocks) - Date.now() : 60000;
+        const err = new Error(pool.length
+          ? `所有账号都在冷却中，请 ${Math.max(1, Math.ceil(waitMs / 1000))}s 后重试`
+          : '账号池为空，请先登录或添加账号');
+        err.status = pool.length ? 429 : 503;
+        err.allBlocked = pool.length > 0;
+        err.retryAfter = Math.max(1, Math.ceil(waitMs / 1000));
+        throw err;
+      }
+      tried.add(acc.email);
+
+      const m = {};
+      const runFreshOnAcc = async (useConv) => (plan
+        ? (useConv
+          ? await executeTurnPlan({ plan, messages, conv: useConv, acc, m, chatOpts })
+          : await executeTurnPlanFresh({ plan, messages, acc, m, flat: isNativeFollowUp, chatOpts }))
+        : await executeTurn({ messages, conv: useConv, acc, onDelta, onReasoningDelta, m, chatOpts }));
+      const useConv = attempt === 0 ? conv : null;
+      try {
+        let r;
+        try {
+          r = await runFreshOnAcc(useConv);
+        } catch (err) {
+          if (useConv && !hasSentOutput() && (err.status === 404 || err.status === 409)) {
+            console.log(`[恢复] 会话 ${useConv.chatId} 失效 (HTTP ${err.status})，账号 ${acc.email} 自动新建会话重试...`);
+            conversations.delete(key);
+            r = await runFreshOnAcc(null);
+          } else {
+            throw err;
+          }
+        }
+
+        conversations.set(key, r.conv);
+        usageSeenChars.set(key, promptChars);
+        return {
+          text: r.text,
+          reasoningText: r.reasoningText || '',
+          nativeCalls: r.nativeCalls || [],
+          chatId: r.conv.chatId,
+          account: acc.email,
+          usage: {
+            promptChars,
+            completionChars: (r.text || '').length,
+            reasoningChars: m.reasoningChars || 0,
+            ttftMs: m.ttftAt || 0,
+            newInputChars,
+            cachedChars,
+          },
+        };
+      } catch (e) {
+        lastError = e;
+        if (chatOpts.signal?.aborted || e.status === 499) throw e;
+        if (hasSentOutput()) throw e; // 已向客户端下发正文字节，不再切换账号重放
+
+        if (e.rateLimited || e.status === 429) {
+          if (pool.length > 1) blockAccount(acc, e.retryAfter, '限速');
+          conversations.delete(key);
+          continue;
+        }
+        if (e.authFailed || e.status === 401) {
+          if (pool.length > 1) {
+            acc.authFailed = true;
+            blockAccount(acc, 3600, '鉴权失效');
+          }
+          conversations.delete(key);
+          continue;
+        }
+        if (!e.cfChallenged && (e.transient || e.status <= 0 || e.status >= 500)) {
+          console.log(`[重试] 账号 ${acc.email} 上游异常 (${e.message})，切换下一账号...`);
+          conversations.delete(key);
+          continue;
+        }
+        throw e;
+      }
+    }
+    throw lastError || new Error('所有尝试均失败');
+  }
+
+  function errorHttpMeta(e) {
+    if (e.status === 400) return { code: 400, type: 'invalid_request_error' };
+    if (e.status === 401 || e.authFailed) return { code: 401, type: 'authentication_error' };
+    if (e.status === 429 || e.rateLimited) return { code: 429, type: 'rate_limit_error' };
+    if (e.status === 403 || e.cfChallenged) return { code: 403, type: 'upstream_forbidden' };
+    if (e.status === 503) return { code: 503, type: 'service_unavailable' };
+    if (e.status <= 0 || e.transient || e.status >= 502) return { code: 502, type: 'upstream_error' };
+    return { code: 500, type: 'server_error' };
+  }
+
+  /**
+   * 统一处理 /v1/chat/completions（底层输出解耦，同时支持 Node ServerResponse 与 Web Response）
+   */
+  async function handleChatCompletion(body, sink, { signal = null } = {}) {
+    const messages = Array.isArray(body?.messages) ? body.messages : [];
+    const model = body?.model || 'mistral-large-latest';
+    const stream = !!body?.stream;
+    const convId = body?.conversation_id ?? body?.conversationId ?? body?.user ?? null;
+    const cid = `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 24)}`;
+    const plan = buildToolsPlan(messages, body);
+    if (plan) plan.responseFormat = body?.response_format;
+    const stop = normalizeStop(body?.stop);
+    const maxTokens = Number(body?.max_tokens ?? body?.max_completion_tokens) || 0;
+    const responseFormatDirective = formatResponseFormatDirective(body?.response_format);
+
+    const reasoningEffort = typeof body?.reasoning_effort === 'string'
+      ? body.reasoning_effort
+      : (body?.thinking?.type === 'enabled' ? 'high' : (body?.thinking?.type === 'disabled' ? 'none' : undefined));
+    const modelConfig = buildModelConfig({
+      model,
+      reasoningEffort,
+      temperature: typeof body?.temperature === 'number' ? body.temperature : undefined,
+    });
+    const chatOpts = { modelConfig, signal, proxy: defaultProxy, responseFormatDirective };
+
+    const tReq = Date.now();
+    const record = (ok, account, r, errMsg) => {
+      const promptChars = messages.reduce((s, m0) => s + contentToText(m0?.content).length, 0);
+      const newInputChars = ok ? (r?.usage?.newInputChars ?? promptChars) : 0;
+      const completionChars = ok ? (r?.usage?.completionChars || 0) : 0;
+      const reasoningChars = ok ? (r?.usage?.reasoningChars || 0) : 0;
+      recordUsage({
+        ts: new Date().toISOString(),
+        account: account || null,
+        model,
+        stream,
+        ok,
+        promptChars,
+        completionChars,
+        reasoningChars,
+        newInputChars,
+        estPromptTokens: estTokens(promptChars),
+        estCompletionTokens: estTokens(completionChars),
+        estNewInputTokens: estTokens(newInputChars),
+        estCachedTokens: Math.max(0, estTokens(promptChars) - estTokens(newInputChars)),
+        estReasoningTokens: estTokens(reasoningChars),
+        ttftMs: ok ? (r?.usage?.ttftMs || 0) : 0,
+        elapsedMs: Date.now() - tReq,
+        error: ok ? null : (errMsg || null),
+      });
+    };
+
+    let committed = false;
+    let sentContent = 0;
+
+    const commitStreamHeaders = () => {
+      if (committed) return;
+      committed = true;
+      sink.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      });
+      sink.write(sse(completionChunk(model, { role: 'assistant', content: '' }, null, cid)));
+    };
+
+    try {
+      if (!stream) {
+        const r = await runTurn({ messages, convId, ...(plan ? { plan } : {}), chatOpts });
+        record(true, r.account, r);
+        const usage = {
+          prompt_tokens: estTokens(r.usage.promptChars),
+          completion_tokens: estTokens(r.usage.completionChars),
+          total_tokens: estTokens(r.usage.promptChars) + estTokens(r.usage.completionChars),
+        };
+        sink.writeHead(200, { 'content-type': 'application/json' });
+        if (plan) {
+          const out = resolveToolOutput(r, body);
+          const hasCalls = out.calls.length > 0;
+          const constrained = hasCalls ? { text: out.content || '', finishReason: 'tool_calls' } : applyOutputConstraints(out.content || '', { stop, maxTokens });
+          const message = { role: 'assistant', content: hasCalls ? (constrained.text || null) : (constrained.text || '') };
+          if (hasCalls) message.tool_calls = out.calls;
+          if (exposeReasoning && r.reasoningText) message.reasoning_content = r.reasoningText;
+          sink.end(JSON.stringify({
+            id: cid, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model,
+            choices: [{ index: 0, message, finish_reason: hasCalls ? 'tool_calls' : constrained.finishReason }],
+            usage,
+            usage_estimated: true,
+            chat_id: r.chatId,
+            account: r.account,
+          }));
+          return;
+        }
+        const constrained = applyOutputConstraints(r.text, { stop, maxTokens });
+        const message = { role: 'assistant', content: constrained.text };
+        if (exposeReasoning && r.reasoningText) message.reasoning_content = r.reasoningText;
+        sink.end(JSON.stringify({
+          id: cid, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model,
+          choices: [{ index: 0, message, finish_reason: constrained.finishReason }],
+          usage,
+          usage_estimated: true,
+          chat_id: r.chatId,
+          account: r.account,
+        }));
+        return;
+      }
+
+      // 流式：预输出提交 —— 收到首个实际增量或 plan 完成后再下发 HTTP 200 头
+      const streamFilter = !plan && (stop.length || maxTokens > 0)
+        ? createStreamConstraintFilter({ stop, maxTokens })
+        : null;
+
+      const r = await runTurn({
+        messages,
+        convId,
+        ...(plan ? { plan } : {}),
+        chatOpts,
+        hasSentOutput: () => committed,
+        onReasoningDelta: (!plan && exposeReasoning) ? (rd) => {
+          commitStreamHeaders();
+          sentContent++;
+          sink.write(sse(completionChunk(model, { reasoning_content: rd }, null, cid)));
+        } : undefined,
+        onDelta: plan ? undefined : (d) => {
+          const emit = streamFilter ? streamFilter.push(d) : d;
+          if (!emit) return;
+          commitStreamHeaders();
+          sentContent++;
+          sink.write(sse(completionChunk(model, { content: emit }, null, cid)));
+        },
+      });
+      record(true, r.account, r);
+      commitStreamHeaders();
+
+      let finishReason = 'stop';
+      if (plan) {
+        const out = resolveToolOutput(r, body);
+        if (exposeReasoning && r.reasoningText) {
+          sink.write(sse(completionChunk(model, { reasoning_content: r.reasoningText }, null, cid)));
+        }
+        const hasCalls = out.calls.length > 0;
+        if (hasCalls) {
+          if (out.content) {
+            sentContent++;
+            sink.write(sse(completionChunk(model, { content: out.content }, null, cid)));
+          }
+          out.calls.forEach((c, i) => sink.write(sse(completionChunk(
+            model,
+            { tool_calls: [{ index: i, id: c.id, type: 'function', function: c.function }] },
+            null, cid,
+          ))));
+          finishReason = 'tool_calls';
+        } else {
+          const constrained = applyOutputConstraints(out.content || r.text || '', { stop, maxTokens });
+          finishReason = constrained.finishReason;
+          if (constrained.text || !sentContent) {
+            sink.write(sse(completionChunk(model, { content: constrained.text }, null, cid)));
+          }
+        }
+      } else {
+        if (streamFilter) {
+          const tail = streamFilter.flush();
+          if (tail) {
+            sentContent++;
+            sink.write(sse(completionChunk(model, { content: tail }, null, cid)));
+          }
+          finishReason = streamFilter.reason();
+        } else if (!sentContent) {
+          sink.write(sse(completionChunk(model, { content: r.text || '' }, null, cid)));
+        }
+      }
+
+      sink.write(sse(completionChunk(model, {}, finishReason, cid)));
+      if (body?.stream_options?.include_usage) {
+        const usage = {
+          prompt_tokens: estTokens(r.usage.promptChars),
+          completion_tokens: estTokens(r.usage.completionChars),
+          total_tokens: estTokens(r.usage.promptChars) + estTokens(r.usage.completionChars),
+        };
+        sink.write(sse({ id: cid, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model, choices: [], usage, usage_estimated: true }));
+      }
+      sink.write('data: [DONE]\n\n');
+      sink.end();
+    } catch (e) {
+      console.log(`[反代错误] ${e.message}`);
+      record(false, null, null, e.message);
+      const { code, type } = errorHttpMeta(e);
+      const payload = JSON.stringify({ error: { message: e.message, type, cf_challenged: e.cfChallenged === true } });
+      if (stream) {
+        if (!committed) {
+          sink.writeHead(code, { 'content-type': 'application/json', 'retry-after': String(e.retryAfter || 60) });
+          sink.end(payload);
+        } else {
+          sink.write(`data: ${payload}\n\n`);
+          sink.write('data: [DONE]\n\n');
+          sink.end();
+        }
+      } else {
+        sink.writeHead(code, { 'content-type': 'application/json', 'retry-after': String(e.retryAfter || 60) });
+        sink.end(payload);
+      }
+    }
+  }
+
+  /** 处理控制台页面及 /admin/* 管理接口，同时被 HTTP 代理与进程内 fetch 复用 */
+  async function handleAdminRoute(method, path, readJsonBody) {
+    const jsonRes = (status, obj) => ({
+      status,
+      headers: { 'content-type': 'application/json' },
+      bodyText: JSON.stringify(obj),
+    });
+
+    if (method === 'GET' && path === '/panel') {
+      return {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        bodyText: renderPanelHtml(),
+      };
+    }
+    if (method === 'GET' && (path === '/admin/pool' || path === '/admin/status')) {
+      return jsonRes(200, poolStatus());
+    }
+    if (method === 'GET' && path === '/admin/accounts') {
+      return jsonRes(200, accountsSummary());
+    }
+    if (method === 'GET' && path === '/admin/usage') {
+      return jsonRes(200, { estimated: true, ...usageStats() });
+    }
+    if (method === 'POST' && path === '/admin/reload') {
+      const total = reloadPool('手动刷新');
+      refreshKey('手动刷新');
+      refreshProfile('手动刷新');
+      return jsonRes(200, { ok: true, total, proOnly, strategy: poolStrategy });
+    }
+    if (method === 'GET' && path === '/admin/strategy') {
+      return jsonRes(200, { strategy: poolStrategy, poolStrategy });
+    }
+    if (method === 'POST' && path === '/admin/strategy') {
+      let body = {};
+      try { body = await readJsonBody(); } catch (e) { return jsonRes(e.status || 400, { error: { message: e.message, type: 'invalid_request_error' } }); }
+      const s = setStrategy(body?.strategy);
+      return jsonRes(200, { ok: true, strategy: s, poolStrategy: s });
+    }
+    if (method === 'GET' && path === '/admin/tokens') {
+      return jsonRes(200, getTokensInfo());
+    }
+    if (method === 'POST' && path === '/admin/tokens') {
+      let body = {};
+      try { body = await readJsonBody(); } catch (e) { return jsonRes(e.status || 400, { error: { message: e.message, type: 'invalid_request_error' } }); }
+      const saved = saveTokens(body?.content ?? body?.tokens ?? '');
+      return jsonRes(200, { ok: true, ...saved });
+    }
+    if (method === 'POST' && path === '/admin/tokens/test') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      const probe = await probeTokens({ content: body?.content ?? body?.tokens ?? null, checkGuest: body?.checkGuest === true });
+      return jsonRes(200, { ok: true, ...probe });
+    }
+    if (method === 'GET' && path === '/admin/cards') {
+      return jsonRes(200, getCardsInfo());
+    }
+    if (method === 'POST' && path === '/admin/cards') {
+      let body = {};
+      try { body = await readJsonBody(); } catch (e) { return jsonRes(e.status || 400, { error: { message: e.message, type: 'invalid_request_error' } }); }
+      const saved = saveCards(body?.content ?? '');
+      return jsonRes(200, { ok: true, ...saved });
+    }
+    if (method === 'GET' && path === '/admin/register') {
+      return jsonRes(200, { jobs: listRegistrationJobs() });
+    }
+    if (method === 'POST' && path.startsWith('/admin/register/') && path.endsWith('/stop')) {
+      const id = decodeURIComponent(path.slice('/admin/register/'.length, -'/stop'.length));
+      const job = stopRegistrationJob(id);
+      return jsonRes(job ? 200 : 404, job ? { ok: true, job } : { error: { message: '未找到注册任务', type: 'not_found' } });
+    }
+    if (method === 'GET' && path.startsWith('/admin/register/')) {
+      const id = decodeURIComponent(path.slice('/admin/register/'.length));
+      const job = getRegistrationJob(id);
+      return jsonRes(job ? 200 : 404, job || { error: { message: '未找到注册任务', type: 'not_found' } });
+    }
+    if (method === 'POST' && path === '/admin/register') {
+      let bodyR = {};
+      try { bodyR = await readJsonBody(); } catch (e) {
+        return jsonRes(e.status || 400, { error: { message: e.message, type: 'invalid_request_error' } });
+      }
+      try {
+        const res = await startRegistrationJob(bodyR);
+        return jsonRes(res.async ? 202 : 200, { ok: true, job: res.job });
+      } catch (e) {
+        return jsonRes(e.status || 400, { error: { message: e.message, type: 'invalid_request_error' } });
+      }
+    }
+    if (method === 'POST' && path === '/admin/oauth-complete') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      const info = completeOauthSession(body?.session, body);
+      return jsonRes(info.ok ? 200 : 400, info);
+    }
+    if (method === 'GET' && path.startsWith('/admin/oauth-status/')) {
+      const sid = decodeURIComponent(path.slice('/admin/oauth-status/'.length));
+      return jsonRes(200, getOauthSessionStatus(sid));
+    }
+    if (method === 'GET' && path === '/admin/profile') {
+      return jsonRes(200, { profile: getClientProfile() });
+    }
+    if (method === 'POST' && path === '/admin/profile') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      const p = setProfile(body?.profile);
+      return jsonRes(200, { ok: true, profile: p });
+    }
+    return null;
+  }
+
+  /** Web Fetch 接口（供插件直连模式处理标准 Request/init 并返回 Web Response） */
+  async function handleFetch(input, init = {}) {
+    const urlStr = input instanceof Request ? input.url : String(input || '');
+    const u = new URL(urlStr, 'https://mistral-pool.magpie-plugin.invalid');
+    const path = u.pathname.replace(/\/+$/, '') || '/';
+    const method = (init?.method || (input instanceof Request ? input.method : 'GET') || 'GET').toUpperCase();
+
+    if (method === 'GET' && path === '/v1/models') {
+      return new Response(JSON.stringify({
+        object: 'list',
+        data: DEFAULT_MODEL_IDS.map((id) => ({ id, object: 'model', owned_by: 'mistral', created: 1700000000 })),
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (method === 'GET' && path.startsWith('/v1/models/')) {
+      const id = decodeURIComponent(path.slice('/v1/models/'.length));
+      if (!DEFAULT_MODEL_IDS.includes(id)) {
+        return new Response(JSON.stringify({ error: { message: `未知模型: ${id}`, type: 'invalid_request_error' } }), {
+          status: 404, headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ id, object: 'model', owned_by: 'mistral', created: 1700000000 }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (method === 'GET' && (path === '/health' || path === '/')) {
+      return new Response(JSON.stringify({ status: 'ok', service: 'mistral-pool-direct', conversations: conversations.size }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    }
+    const readFetchJson = async () => {
+      try {
+        const rawB = init?.body ?? (input instanceof Request ? await input.clone().text() : '');
+        return JSON.parse(typeof rawB === 'string' ? (rawB || '{}') : '{}');
+      } catch {
+        const e = new Error('请求体不是合法 JSON');
+        e.status = 400;
+        throw e;
+      }
+    };
+    const adminRes = await handleAdminRoute(method, path, readFetchJson);
+    if (adminRes) {
+      return new Response(adminRes.bodyText, { status: adminRes.status, headers: adminRes.headers });
+    }
+    if (method !== 'POST' || !path.endsWith('/chat/completions')) {
+      return new Response(JSON.stringify({ error: { message: `未知端点: ${method} ${path}`, type: 'invalid_request_error' } }), {
+        status: 404, headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    let raw = '';
+    const rawBody = init?.body ?? (input instanceof Request ? await input.clone().text() : null);
+    if (typeof rawBody === 'string') raw = rawBody;
+    else if (rawBody instanceof Uint8Array) raw = new TextDecoder().decode(rawBody);
+    else if (rawBody instanceof ArrayBuffer) raw = new TextDecoder().decode(new Uint8Array(rawBody));
+    else if (rawBody != null) raw = await new Response(rawBody).text();
+
+    let body;
+    try { body = JSON.parse(raw || '{}'); } catch {
+      return new Response(JSON.stringify({ error: { message: '请求体不是合法 JSON', type: 'invalid_request_error' } }), {
+        status: 400, headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    const signal = init?.signal || (input instanceof Request ? input.signal : null);
+    const enc = new TextEncoder();
+
+    return new Promise((resolve) => {
+      let headStatus = 200;
+      let headHeaders = {};
+      let resolved = false;
+      let controller = null;
+      let buffered = [];
+      let closed = false;
+
+      const sink = {
+        writeHead(code, headers = {}) {
+          headStatus = code;
+          headHeaders = headers;
+          const isSse = String(headers['content-type'] || '').includes('text/event-stream');
+          if (isSse && !resolved) {
+            resolved = true;
+            const streamBody = new ReadableStream({
+              start(ctrl) {
+                controller = ctrl;
+                for (const chunk of buffered) ctrl.enqueue(enc.encode(chunk));
+                buffered = [];
+                if (closed) { try { ctrl.close(); } catch {} }
+              },
+              cancel() { closed = true; },
+            });
+            resolve(new Response(streamBody, { status: headStatus, headers: headHeaders }));
+          }
+        },
+        write(chunk) {
+          if (closed) return;
+          if (controller) controller.enqueue(enc.encode(String(chunk)));
+          else buffered.push(String(chunk));
+        },
+        end(finalChunk) {
+          if (finalChunk != null) sink.write(finalChunk);
+          closed = true;
+          if (!resolved) {
+            resolved = true;
+            resolve(new Response(buffered.join(''), { status: headStatus, headers: headHeaders }));
+            buffered = [];
+          } else if (controller) {
+            try { controller.close(); } catch {}
+          }
+        },
+      };
+
+      handleChatCompletion(body, sink, { signal }).catch((err) => {
+        if (!resolved) {
+          resolved = true;
+          resolve(new Response(JSON.stringify({ error: { message: String(err?.message || err), type: 'server_error' } }), {
+            status: 500, headers: { 'content-type': 'application/json' },
+          }));
+        } else if (controller) {
+          try { controller.error(err); } catch {}
+        }
+      });
+    });
+  }
+
+  function accountsSummary() {
+    const now = Date.now();
+    const liveByEmail = new Map(pool.map((a) => [a.email, a]));
+    const rows = [];
+    const seen = new Set();
+    for (const [email, rec] of Object.entries(allAccounts || {})) {
+      if (!rec) continue;
+      seen.add(email);
+      const live = liveByEmail.get(email);
+      rows.push({
+        email,
+        pro: rec.pro === true,
+        plan: rec.pro_plan || null,
+        valid: rec.valid !== false,
+        inPool: !!live,
+        registeredAt: rec.registered_at || null,
+        authFailed: !!live?.authFailed,
+        blockedFor: live && live.blockedUntil > now ? Math.ceil((live.blockedUntil - now) / 1000) : 0,
+      });
+    }
+    for (const a of pool) {
+      if (seen.has(a.email)) continue;
+      rows.push({
+        email: a.email,
+        pro: a.pro === true,
+        plan: null,
+        valid: !a.authFailed,
+        inPool: true,
+        registeredAt: null,
+        authFailed: !!a.authFailed,
+        blockedFor: a.blockedUntil > now ? Math.ceil((a.blockedUntil - now) / 1000) : 0,
+      });
+    }
+    return {
+      total: rows.length,
+      inPool: pool.length,
+      pro: rows.filter((r) => r.pro && r.valid).length,
+      free: rows.filter((r) => !r.pro && r.valid).length,
+      invalid: rows.filter((r) => !r.valid).length,
+      accounts: rows,
+    };
+  }
+
+  const snapJob = ({ _promise, _ctl, ...rest }) => rest;
+
+  function listRegistrationJobs() {
+    return [...regJobs.values()].map(snapJob).reverse();
+  }
+
+  function getRegistrationJob(id) {
+    const j = regJobs.get(String(id || ''));
+    return j ? snapJob(j) : null;
+  }
+
+  function stopRegistrationJob(id) {
+    const j = regJobs.get(String(id || ''));
+    if (!j) return null;
+    j.stopRequested = true;
+    if (j.status === 'running') {
+      j.stopReason = '正在停止（等待当前进行中的请求收尾）...';
+      try { j._ctl?.abort(); } catch {}
+    }
+    return snapJob(j);
+  }
+
+  function getTokensInfo() {
+    const f = resolve(tokensFile || 'feimao_tokens.txt');
+    let content = '';
+    try { if (existsSync(f)) content = readFileSync(f, 'utf8'); } catch {}
+    const tokens = loadTokensFile(f);
+    return { file: f, count: tokens.length, content };
+  }
+
+  function saveTokens(content) {
+    const f = resolve(tokensFile || 'feimao_tokens.txt');
+    return saveTokensFile(f, content);
+  }
+
+  async function probeTokens({ content = null, checkGuest = false } = {}) {
+    const f = resolve(tokensFile || 'feimao_tokens.txt');
+    return testFeimaoTokens({
+      tokensFile: f,
+      inlineTokens: content,
+      fetchFn: regDefaults.fetchFn || null,
+      checkGuest: !!checkGuest,
+    });
+  }
+
+  function getCardsInfo() {
+    return inspectCardPool({
+      cardsFile,
+      cardsDir: baseDir || '.',
+      accountsFile: accountsFile || 'accounts.json',
+    });
+  }
+
+  function saveCards(content) {
+    return saveCardsFile({
+      cardsFile,
+      cardsDir: baseDir || '.',
+      accountsFile: accountsFile || 'accounts.json',
+      content,
+    });
+  }
+
+  function completeOauthSession(session, opts = {}) {
+    const sid = String(session || '').trim();
+    if (!sid) return { ok: false, error: '缺少 session 标识' };
+    reloadPool('OAuth 接入刷新');
+    let picked = null;
+    if (accountsFile && existsSync(accountsFile)) {
+      const all = loadAccountsFile(accountsFile);
+      const list = Object.values(all).filter((a) => a && a.valid !== false && cookieOf(a));
+      list.sort((a, b) => Date.parse(b.registered_at || b.updated_at || '') - Date.parse(a.registered_at || a.updated_at || ''));
+      picked = opts?.email ? (list.find((a) => a.email === opts.email) || list[0]) : list[0];
+    }
+    const ck = picked ? cookieOf(picked) : (pool[0]?.cookie || '');
+    const email = picked?.email || pool[0]?.email || null;
+    const pro = picked ? picked.pro === true : (pool[0]?.pro === true);
+    if (!ck) {
+      return { ok: false, error: '当前账号池尚无有效账号，请先完成至少 1 个账号注册入池' };
+    }
+    const payload = {
+      ok: true,
+      completed: true,
+      completedAt: new Date().toISOString(),
+      email,
+      pro,
+      cookieString: ck,
+      totalInPool: pool.length,
+    };
+    oauthSessions.set(sid, payload);
+    return payload;
+  }
+
+  function getOauthSessionStatus(session) {
+    const sid = String(session || '').trim();
+    return oauthSessions.get(sid) || { completed: false };
+  }
+
+  async function startRegistrationJob(params = {}) {
+    const targetAcc = params.accountsFile || accountsFile;
+    if (!targetAcc) {
+      const err = new Error('当前引擎未配置 accountsFile，无法落盘注册账号');
+      err.status = 400;
+      throw err;
+    }
+    const mode = ['free', 'pro', 'auto'].includes(params.mode) ? params.mode : 'auto';
+    const untilMailboxExhausted = params.untilMailboxExhausted === true || params.count === 0 || params.count === '0';
+    const maxCount = Math.min(500, Math.max(1, Math.floor(Number(params.maxCount) || 200)));
+    const count = untilMailboxExhausted ? 0 : Math.min(50, Math.max(1, Math.floor(Number(params.count) || 1)));
+    const concurrency = Math.min(5, Math.max(1, Math.floor(Number(params.concurrency) || 2)));
+    const inlineCards = Array.isArray(params.cards)
+      ? params.cards
+      : (params.card ? [params.card] : (typeof params.cards === 'string' ? params.cards : null));
+    const inlineTokens = params.inlineTokens ?? params.feimaoTokens ?? null;
+    const isAsync = params.async === true;
+    const ctl = new AbortController();
+
+    const id = `reg-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
+    const job = {
+      id,
+      status: 'running',
+      upgradeExisting: params.upgradeExisting === true,
+      mode,
+      count,
+      untilMailboxExhausted,
+      maxCount: untilMailboxExhausted ? maxCount : null,
+      concurrency,
+      dryRun: params.dryRun === true,
+      completed: 0,
+      enrolled: 0,
+      pro: 0,
+      free: 0,
+      failed: 0,
+      stoppedByMailboxExhausted: false,
+      stopReason: null,
+      stopRequested: false,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      logs: [],
+      summary: null,
+      error: null,
+      _ctl: ctl,
+    };
+    regJobs.set(id, job);
+    if (regJobs.size > 50) {
+      const oldest = regJobs.keys().next().value;
+      regJobs.delete(oldest);
+    }
+
+    const pushLog = (phase, msg) => {
+      job.logs.push(`[${phase}] ${msg}`);
+      if (job.logs.length > 250) job.logs.shift();
+    };
+
+    const runPromise = (async () => {
+      try {
+        const targetDir = dirname(resolve(targetAcc));
+        const sharedOpts = {
+          ...regDefaults,
+          accountsFile: targetAcc,
+          cookiesDir: cookiesDir || join(targetDir, 'cookies'),
+          tokensFile: tokensFile || join(targetDir, 'feimao_tokens.txt'),
+          stateFile: mailStateFile || join(targetDir, 'feimao_tokens_state.json'),
+          inlineTokens,
+          replaceTokens: params.replaceTokens === true,
+          cardsFile: params.cardsFile ?? cardsFile,
+          inlineCards,
+          promoCode: params.promoCode || params.promo || undefined,
+          proxy: params.proxy ?? defaultProxy ?? null,
+          concurrency,
+          dryRun: params.dryRun === true,
+          forceGuest: params.forceGuest === true,
+          skipAddress: params.skipAddress === true,
+          skipCard: params.skipCard === true,
+          skipRedeem: params.skipRedeem === true,
+          signal: ctl.signal,
+          onEnrolled: () => { reloadPool('注册入池'); },
+          log: pushLog,
+        };
+        const summary = params.upgradeExisting === true
+          ? await upgradeExistingAccounts({ ...sharedOpts, limit: params.limit ? Number(params.limit) : 0 })
+          : await batchRegister({
+            ...sharedOpts,
+            count,
+            untilMailboxExhausted,
+            maxCount,
+            mode,
+            allowFreeFallback: params.allowFreeFallback !== false,
+            onProgress: (p) => {
+              job.completed = p.completed;
+              if (p.stopReason) job.stopReason = p.stopReason;
+              if (p.last?.enrolled) {
+                job.enrolled++;
+                if (p.last.pro) job.pro++;
+                else job.free++;
+              } else if (p.last && !p.last.ok) {
+                job.failed++;
+              }
+            },
+          });
+        if (!params.dryRun) reloadPool('注册完成');
+        job.summary = summary;
+        if (params.upgradeExisting === true) {
+          job.completed = summary.willAttempt || 0;
+          job.pro = summary.upgraded || 0;
+          job.failed = summary.failed || 0;
+          job.status = ctl.signal.aborted ? 'stopped' : 'completed';
+        } else {
+          job.completed = summary.results?.length || 0;
+          job.enrolled = summary.enrolled || 0;
+          job.pro = summary.pro || 0;
+          job.free = summary.free || 0;
+          job.failed = summary.failed || 0;
+          job.stoppedByMailboxExhausted = !!summary.stoppedByMailboxExhausted;
+          if (summary.stopReason) job.stopReason = summary.stopReason;
+          job.status = ctl.signal.aborted && !summary.stoppedByMailboxExhausted ? 'stopped' : 'completed';
+        }
+      } catch (e) {
+        job.status = ctl.signal.aborted ? 'stopped' : 'failed';
+        job.error = ctl.signal.aborted ? null : e.message;
+        if (ctl.signal.aborted) job.stopReason = '已手动停止';
+        pushLog(ctl.signal.aborted ? 'STOP' : 'ERR', e.message);
+      } finally {
+        job.finishedAt = new Date().toISOString();
+      }
+      return snapJob(job);
+    })();
+    job._promise = runPromise;
+
+    if (isAsync) {
+      return { job: snapJob(job), async: true };
+    }
+    return { job: await runPromise, async: false };
+  }
+
+  return {
+    pool,
+    conversations,
+    reloadPool,
+    setStaticAccounts,
+    refreshKey,
+    refreshProfile,
+    setProfile,
+    setStrategy,
+    getStrategy: () => poolStrategy,
+    getProfile: () => getClientProfile(),
+    getApiKey: () => apiKey,
+    poolStatus,
+    accountsSummary,
+    getTokensInfo,
+    saveTokens,
+    probeTokens,
+    getCardsInfo,
+    saveCards,
+    startRegistrationJob,
+    stopRegistrationJob,
+    listRegistrationJobs,
+    getRegistrationJob,
+    completeOauthSession,
+    getOauthSessionStatus,
+    usageStats,
+    handleChatCompletion,
+    handleAdminRoute,
+    handleFetch,
+    startBackgroundLoops,
+    stopBackgroundLoops,
+  };
+}

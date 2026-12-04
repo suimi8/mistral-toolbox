@@ -13,6 +13,8 @@ test_fresh_config.json
 test_pipe_config.json
 *_config.json
 proxy_key.txt
+pool_strategy.txt
+client_profile.txt
 
 # ---- 运行产物与统计 ----
 usage_stats.json

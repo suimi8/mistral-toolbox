@@ -1,0 +1,15 @@
+accounts.json
+cards*.txt
+cards*.csv
+feimao_tokens.txt
+feimao_tokens_state.json
+proxy_key.txt
+client_profile.txt
+pool_strategy.txt
+usage_stats.json
+cookies/
+test_pipe_config.json
+test_fresh_config.json
+*.log
+.DS_Store
+node_modules/
