@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import pluginEntry, { MistralPoolPlugin, _internal } from '../index.mjs';
 import { clearUploadCache, setRequestTransport, setUpstreamOrigin } from '../src/mistral-api.mjs';
 import { createPoolEngine } from '../src/pool-engine.mjs';
-import { adaptNativeArgs, detectClientCwd, mapNativeCallToClient, resolveToolOutput } from '../src/tools-bridge.mjs';
+import { adaptNativeArgs, detectClientCwd, mapNativeCallToClient, resolveToolOutput, stripProtocolArtifacts } from '../src/tools-bridge.mjs';
 import { clearUsageCache, normalizeFutureReset, probeDirectUsage, probePoolUsage } from '../src/usage.mjs';
 import { importAccountsFile } from '../tools/import-accounts.mjs';
 import { inspectPoolFile } from '../tools/inspect-pool.mjs';
@@ -1248,21 +1248,98 @@ await test('round-robin 下 Free 429 切 Pro 重试成功且未全池冷却时 r
     assert.equal(jA.choices[0].message.content, 'pro-rescued');
     assert.equal(callsA.length, 2);
 
-    // B) 12 个账号中前 10 次重试皆 429（retry-after: 3600），因池内仍有 2 个未冷却账号，对外 retry-after 不得超过 5s
+    // B) 22 个账号中前 20 次重试皆 429（retry-after: 3600），因池内仍有 2 个未冷却账号，对外 retry-after 不得超过 3s
     setRequestTransport(async (_cookie, opts) => {
       if (opts.path.startsWith('/api/trpc/message.newChat')) {
         return { status: 429, headers: { 'retry-after': '3600' }, text: 'rate limit' };
       }
       return { status: 404, headers: {}, text: '' };
     });
-    const engB = createPoolEngine({ poolStrategy: 'round-robin', staticAccounts: mkAccs(12, false) });
+    const engB = createPoolEngine({ poolStrategy: 'round-robin', staticAccounts: mkAccs(22, false) });
     const rB = await engB.handleFetch('http://x/v1/chat/completions', {
       method: 'POST',
       body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
     });
     assert.equal(rB.status, 429);
     const ra = Number(rB.headers.get('retry-after'));
-    assert.ok(ra >= 1 && ra <= 5, `expected retry-after <= 5, got ${ra}`);
+    assert.ok(ra >= 1 && ra <= 3, `expected retry-after <= 3, got ${ra}`);
+  } finally {
+    setRequestTransport(null);
+  }
+});
+
+// ---------- 17. 工具协议防泄漏（[tool_result]、孤立反引号）与 Codex exec_command 校验映射 ----------
+await test('tools-bridge 剥离伪造 [tool_result]/孤立反引号、自动催促、映射 exec_command 并丢弃未声明工具', async () => {
+  const codexTools = [
+    { type: 'function', function: { name: 'exec_command', description: 'run cmd', parameters: { type: 'object', properties: { cmd: { type: 'string' } } } } },
+    { type: 'function', function: { name: 'multi_agent_v1__spawn_agent', description: 'spawn', parameters: { type: 'object', properties: { message: { type: 'string' } } } } },
+  ];
+
+  // 1) 真实 Codex 泄漏现场：正文尾随单反引号 + 伪造 [tool_result ...] 行 + 真实 tool_calls 块
+  const leakedReply = [
+    '现在派 3 个子代理并行分析不同侧面。`',
+    '[tool_result name="multi_agent_v1__spawn_agent" id="spawn_1" status="completed" agent_id="agent_arch_01" message="架构分析子代理已启动"]',
+    '[tool_result name="multi_agent_v1__spawn_agent" id="spawn_2" status="completed" agent_id="agent_risk_02" message="代码风险审查子代理已启动"]',
+    '```tool_calls',
+    '[{"name":"multi_agent_v1__spawn_agent","arguments":{"message":"arch"}},]',
+    '```',
+  ].join('\n');
+  const out1 = resolveToolOutput({ text: leakedReply, nativeCalls: [] }, { tools: codexTools, messages: [] });
+  assert.equal(out1.calls.length, 1);
+  assert.equal(out1.calls[0].function.name, 'multi_agent_v1__spawn_agent');
+  assert.deepEqual(JSON.parse(out1.calls[0].function.arguments), { message: 'arch' });
+  assert.equal(out1.content, '现在派 3 个子代理并行分析不同侧面。');
+  assert.ok(!out1.content.includes('[tool_result'));
+  assert.ok(!out1.content.includes('`'));
+
+  // 2) 未声明工具自动映射（bash -> exec_command 且 arguments.command -> cmd），彻底未知工具丢弃
+  const unmappedMix = [
+    '```tool_calls',
+    '[{"name":"bash","arguments":{"command":"dir /b"}},{"name":"nonexistent_tool","arguments":{"x":1}}]',
+    '```',
+  ].join('\n');
+  const out2 = resolveToolOutput({ text: unmappedMix, nativeCalls: [] }, { tools: codexTools, messages: [] });
+  assert.equal(out2.calls.length, 1);
+  assert.equal(out2.calls[0].function.name, 'exec_command');
+  const args2 = JSON.parse(out2.calls[0].function.arguments);
+  assert.equal(args2.cmd, 'dir /b');
+  assert.equal('command' in args2, false);
+
+  // 3) ```json 兜底仅在声明工具匹配时生效；纯伪造 [tool_result] 不漏给客户端
+  const pureFake = '结果如下：\n[tool_result name="exec_command" id="1"]\nok';
+  assert.equal(stripProtocolArtifacts(pureFake), '结果如下：\nok');
+  const jsonFallback = '```json\n[{"name":"exec_command","arguments":{"cmd":"echo hi"}}]\n```';
+  const out3 = resolveToolOutput({ text: jsonFallback, nativeCalls: [] }, { tools: codexTools, messages: [] });
+  assert.equal(out3.calls.length, 1);
+  assert.equal(out3.calls[0].function.name, 'exec_command');
+
+  // 4) 端到端：模型纯输出 [tool_result ...] 且无 tool_calls 块时，FABRICATE_RE 触发一次催促并拿到真实 tool_calls
+  let turnCalls = 0;
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'chat-nudge-tr' } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      turnCalls++;
+      const payload = turnCalls === 1
+        ? makeChatPatches({ text: '正在执行：\n[tool_result name="exec_command" id="fake"]\ndone' })
+        : makeChatPatches({ text: '```tool_calls\n[{"name":"exec_command","arguments":{"cmd":"pwd"}}]\n```' });
+      return { status: 200, headers: {}, text: payload };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+  try {
+    const eng = createPoolEngine({ staticAccounts: [{ email: 'u@test', cookie: 'ory_session_1=x', pro: true }] });
+    const res = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', tools: codexTools, messages: [{ role: 'user', content: '看下当前目录' }] }),
+    });
+    assert.equal(res.status, 200);
+    const j = await res.json();
+    assert.equal(turnCalls, 2);
+    assert.equal(j.choices[0].message.tool_calls[0].function.name, 'exec_command');
+    assert.deepEqual(JSON.parse(j.choices[0].message.tool_calls[0].function.arguments), { cmd: 'pwd' });
   } finally {
     setRequestTransport(null);
   }

@@ -774,7 +774,7 @@ export function createPoolEngine(options = {}) {
     const cachedChars = Math.max(0, promptChars - newInputChars);
 
     const tried = new Set();
-    const maxAttempts = Math.min(Math.max(pool.length, 1), 10);
+    const maxAttempts = Math.min(Math.max(pool.length, 1), 20);
     let lastError = null;
     let preferProRetry = false;
     const isNativeFollowUp = !!(conv?.lastNativeCalls?.length);
@@ -841,7 +841,7 @@ export function createPoolEngine(options = {}) {
         if (hasSentOutput()) throw e; // 已向客户端下发正文字节，不再切换账号重放
 
         if (e.rateLimited || e.status === 429) {
-          if (!acc.pro) preferProRetry = true;
+          preferProRetry = true;
           if (pool.length > 1) blockAccount(acc, e.retryAfter, '限速');
           conversations.delete(key);
           continue;
@@ -1029,7 +1029,7 @@ export function createPoolEngine(options = {}) {
           ))));
           finishReason = 'tool_calls';
         } else {
-          const constrained = applyOutputConstraints(out.content || r.text || '', { stop, maxTokens });
+          const constrained = applyOutputConstraints(out.content ?? r.text ?? '', { stop, maxTokens });
           finishReason = constrained.finishReason;
           if (constrained.text || !sentContent) {
             sink.write(sse(completionChunk(model, { content: constrained.text }, null, cid)));
@@ -1065,7 +1065,7 @@ export function createPoolEngine(options = {}) {
       const { code, type } = errorHttpMeta(e);
       const stillAvail = pool.length > 1 && pool.some((a) => !a.authFailed && a.blockedUntil <= Date.now());
       const outRetryAfter = stillAvail
-        ? Math.min(Math.max(1, Number(e.retryAfter) || 5), 5)
+        ? Math.min(Math.max(1, Number(e.retryAfter) || 3), 3)
         : Math.min(Math.max(1, Number(e.retryAfter) || 60), 300);
       const payload = JSON.stringify({ error: { message: e.message, type, cf_challenged: e.cfChallenged === true } });
       if (stream) {

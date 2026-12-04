@@ -10,10 +10,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sendChat, foldStream, extractVisibleText } from './mistral-api.mjs';
 
 export const TOOLCALL_BLOCK_RE = /```(?:tool_calls|tool_call)[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?```/g;
+const JSON_BLOCK_RE = /```json[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?```/g;
 
 const PLAN_CONTINUE_HINT = '[client] The [tool_result ...] messages above contain the real execution outputs from the client application. Base your response on these actual results. Do not repeat already-executed tool calls; only emit a new ```tool_calls block if additional data is still needed, otherwise reply directly in plain text.';
 
-const FABRICATE_RE = /(已创建|已写入|已保存|已读取|已执行|已运行|成功创建|成功执行|成功运行|已完成操作|操作已完成|I'?ve? (created|written|read|ran|run|executed)|I (created|wrote|ran|executed)|used my (real|actual) (tools|file|bash|shell))/i;
+const FABRICATE_RE = /(已创建|已写入|已保存|已读取|已执行|已运行|成功创建|成功执行|成功运行|已完成操作|操作已完成|I'?ve? (created|written|read|ran|run|executed)|I (created|wrote|ran|executed)|used my (real|actual) (tools|file|bash|shell)|\[tool_result\b)/i;
 
 export function contentToText(c) {
   if (typeof c === 'string') return c;
@@ -49,7 +50,7 @@ export function renderToolsAppendix(tools, toolChoice, parallelToolCalls) {
     JSON.stringify([{ name: firstExampleName, arguments: firstExampleArgs }]),
     '```',
     '2. Do NOT substitute built-in sandbox search/weather/file tools for a listed client function — the client application executes these functions in the user\'s environment and sends back [tool_result ...] in the next turn.',
-    '3. Do not claim an action is done or fabricate results before receiving [tool_result ...].',
+    '3. Do not claim an action is done, fabricate results, or output [tool_result ...] yourself before receiving [tool_result ...] from the client.',
     '4. Only reply in plain text when no listed client function call is needed (or after [tool_result ...] gives you the needed data). Avoid rich UI cards/charts when responding via this API.',
   ];
   if (toolChoice === 'required') {
@@ -181,7 +182,70 @@ export function buildToolsPlan(messages, body, opts = {}) {
   };
 }
 
-export function extractToolCalls(text) {
+function parseLooseJson(str) {
+  const s = String(str ?? '').trim();
+  if (!s) throw new Error('empty');
+  try {
+    return JSON.parse(s);
+  } catch {
+    return JSON.parse(s.replace(/,\s*([}\]])/g, '$1'));
+  }
+}
+
+function normalizeArgsJson(args) {
+  if (typeof args === 'string') {
+    const trimmed = args.trim();
+    if (!trimmed) return '{}';
+    try {
+      const parsed = parseLooseJson(trimmed);
+      return JSON.stringify(parsed ?? {});
+    } catch {
+      return '{}';
+    }
+  }
+  if (args == null) return '{}';
+  try {
+    return JSON.stringify(args);
+  } catch {
+    return '{}';
+  }
+}
+
+export function stripProtocolArtifacts(text) {
+  let s = String(text ?? '');
+  if (!s) return '';
+  s = s.replace(/<tools_protocol>[\s\S]*?<\/tools_protocol>/gi, '');
+  s = s.replace(/^[ \t]*\[tool_result\b[^\]]*\][^\r\n]*(?:\r?\n)?/gim, '');
+  s = s.replace(/^[ \t]*\[(?:Reminder|client|Assistant)\][^\r\n]*(?:\r?\n)?/gim, '');
+  s = s.replace(/^[ \t]*`{1,3}[ \t]*$/gm, '');
+  s = s.replace(/([。！？.!?])[ \t]*`(?=[ \t]*(?:\r?\n|$))/g, '$1');
+  s = s.replace(/\n{3,}/g, '\n\n');
+  return s.trim();
+}
+
+function parseBlockItems(rawJson, declaredNames = null, requireDeclared = false) {
+  let arr;
+  try { arr = parseLooseJson(rawJson); } catch { return []; }
+  if (!Array.isArray(arr)) arr = [arr];
+  const cur = [];
+  for (const it of arr) {
+    if (!it || typeof it !== 'object') continue;
+    const f = it.function || it;
+    if (!f?.name || typeof f.name !== 'string') continue;
+    const name = f.name.trim();
+    if (!name) continue;
+    if (requireDeclared && declaredNames?.size && !declaredNames.has(name)) return [];
+    const args = f.arguments ?? it.arguments ?? it.parameters ?? {};
+    cur.push({
+      id: `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+      type: 'function',
+      function: { name, arguments: normalizeArgsJson(args) },
+    });
+  }
+  return cur;
+}
+
+export function extractToolCalls(text, declaredNames = null) {
   const raw = String(text || '');
   const calls = [];
   let content = '';
@@ -189,29 +253,26 @@ export function extractToolCalls(text) {
   TOOLCALL_BLOCK_RE.lastIndex = 0;
   let m;
   while ((m = TOOLCALL_BLOCK_RE.exec(raw))) {
-    let arr;
-    try { arr = JSON.parse(m[1].trim()); } catch { continue; }
-    if (!Array.isArray(arr)) arr = [arr];
-    const cur = [];
-    for (const it of arr) {
-      if (!it || typeof it !== 'object') continue;
-      const f = it.function || it;
-      if (!f?.name) continue;
-      let args = f.arguments ?? it.arguments ?? it.parameters ?? {};
-      if (typeof args === 'string') { try { args = JSON.parse(args); } catch { /* 保留原串 */ } }
-      cur.push({
-        id: `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
-        type: 'function',
-        function: { name: f.name, arguments: typeof args === 'string' ? args : JSON.stringify(args ?? {}) },
-      });
-    }
+    const cur = parseBlockItems(m[1], declaredNames, false);
     if (!cur.length) continue;
     content += raw.slice(last, m.index);
     last = m.index + m[0].length;
     calls.push(...cur);
   }
-  if (!calls.length) return { calls, content: raw };
-  return { calls, content: (content + raw.slice(last)).trim() };
+  if (!calls.length && declaredNames && declaredNames.size > 0) {
+    content = '';
+    last = 0;
+    JSON_BLOCK_RE.lastIndex = 0;
+    while ((m = JSON_BLOCK_RE.exec(raw))) {
+      const cur = parseBlockItems(m[1], declaredNames, true);
+      if (!cur.length) continue;
+      content += raw.slice(last, m.index);
+      last = m.index + m[0].length;
+      calls.push(...cur);
+    }
+  }
+  const remaining = calls.length ? (content + raw.slice(last)) : raw;
+  return { calls, content: stripProtocolArtifacts(remaining) };
 }
 
 export function tipHashOf(messages, upto = messages.length) {
@@ -334,7 +395,7 @@ export function extractNativeToolCalls(message) {
 }
 
 export const NATIVE_NAME_ALIASES = {
-  bash: ['bash', 'shell', 'run_command', 'execute_command', 'execute_bash', 'terminal', 'powershell', 'cmd'],
+  bash: ['bash', 'shell', 'run_command', 'exec_command', 'execute_command', 'execute_bash', 'terminal', 'powershell', 'cmd'],
   read_file: ['read_file', 'read', 'cat', 'view_file'],
   write_file: ['write_file', 'write', 'create_file', 'save_file'],
   edit_file: ['edit_file', 'edit', 'str_replace', 'multiedit'],
@@ -413,8 +474,14 @@ export function adaptNativeArgs(nativeName, args, clientName, clientCwd) {
   if (isShell) {
     const cmd = a.command ?? a.cmd ?? a.script ?? a.code;
     if (cmd != null) {
-      for (const k of ['cmd', 'script', 'code']) delete a[k];
-      a.command = rewriteSandboxPathsInCommand(String(cmd), clientCwd);
+      const rewritten = rewriteSandboxPathsInCommand(String(cmd), clientCwd);
+      if (cn === 'exec_command') {
+        for (const k of ['command', 'script', 'code']) delete a[k];
+        a.cmd = rewritten;
+      } else {
+        for (const k of ['cmd', 'script', 'code']) delete a[k];
+        a.command = rewritten;
+      }
     }
   }
 
@@ -550,16 +617,35 @@ export async function liveSendWithNudge(cookie, conv, liveText, m, opts = {}) {
 }
 
 export function resolveToolOutput(r, body) {
-  const parsed = extractToolCalls(r.text || '');
+  const clientTools = Array.isArray(body?.tools) ? body.tools : (Array.isArray(body?.functions) ? body.functions : []);
+  const declaredNames = new Set(clientTools.map((t) => t?.function?.name || t?.name).filter(Boolean));
+  const clientCwd = detectClientCwd(body?.messages);
+  const parsed = extractToolCalls(r.text || '', declaredNames);
   if (parsed.calls.length) {
-    const calls = body?.parallel_tool_calls === false ? parsed.calls.slice(0, 1) : parsed.calls;
-    return { calls, content: parsed.content, fromNative: false };
+    const validated = [];
+    for (const c of parsed.calls) {
+      if (!declaredNames.size || declaredNames.has(c.function.name)) {
+        validated.push(c);
+        continue;
+      }
+      const mappedName = mapNativeCallToClient(c.function.name, clientTools);
+      if (!mappedName) continue;
+      let parsedArgs = {};
+      try { parsedArgs = parseLooseJson(c.function.arguments); } catch { parsedArgs = {}; }
+      const adapted = adaptNativeArgs(c.function.name, parsedArgs, mappedName, clientCwd);
+      validated.push({
+        ...c,
+        function: { name: mappedName, arguments: normalizeArgsJson(adapted) },
+      });
+    }
+    if (validated.length) {
+      const calls = body?.parallel_tool_calls === false ? validated.slice(0, 1) : validated;
+      return { calls, content: parsed.content, fromNative: false };
+    }
   }
   if (body?.tool_choice === 'none') {
     return { calls: [], content: parsed.content, fromNative: false };
   }
-  const clientTools = Array.isArray(body?.tools) ? body.tools : (Array.isArray(body?.functions) ? body.functions : []);
-  const clientCwd = detectClientCwd(body?.messages);
   const mapped = [];
   for (const nc of r.nativeCalls || []) {
     const name = mapNativeCallToClient(nc.name, clientTools);
@@ -568,12 +654,12 @@ export function resolveToolOutput(r, body) {
     mapped.push({
       id: nc.id,
       type: 'function',
-      function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args ?? {}) },
+      function: { name, arguments: normalizeArgsJson(args) },
     });
   }
   const isResultTurn = Array.isArray(body?.messages) && body.messages.some((m) => m?.role === 'tool' || m?.role === 'function');
   if (mapped.length && isResultTurn && String(r.text || '').trim()) {
-    return { calls: [], content: parsed.content || r.text, fromNative: false };
+    return { calls: [], content: parsed.content || stripProtocolArtifacts(r.text), fromNative: false };
   }
   if (mapped.length) {
     const calls = body?.parallel_tool_calls === false ? mapped.slice(0, 1) : mapped;
