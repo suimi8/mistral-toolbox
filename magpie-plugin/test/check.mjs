@@ -23,7 +23,17 @@ import { join } from 'node:path';
 import pluginEntry, { MistralPoolPlugin, _internal } from '../index.mjs';
 import { clearUploadCache, setRequestTransport, setUpstreamOrigin } from '../src/mistral-api.mjs';
 import { createPoolEngine } from '../src/pool-engine.mjs';
-import { adaptNativeArgs, detectClientCwd, mapNativeCallToClient, resolveToolOutput, stripProtocolArtifacts } from '../src/tools-bridge.mjs';
+import {
+  adaptNativeArgs,
+  buildToolsPlan,
+  detectClientCwd,
+  extractClientTools,
+  mapNativeCallToClient,
+  normalizeCallArgs,
+  normalizeToolChoice,
+  resolveToolOutput,
+  stripProtocolArtifacts,
+} from '../src/tools-bridge.mjs';
 import { clearUsageCache, normalizeFutureReset, probeDirectUsage, probePoolUsage } from '../src/usage.mjs';
 import { importAccountsFile } from '../tools/import-accounts.mjs';
 import { inspectPoolFile } from '../tools/inspect-pool.mjs';
@@ -1382,6 +1392,174 @@ await test('tools-bridge 解析裸 JSON 数组、含花括号/引号/反斜杠 P
   const outNonTool = resolveToolOutput({ text: nonToolJson, nativeCalls: [] }, { tools: codexTools, messages: [] });
   assert.equal(outNonTool.calls.length, 0);
   assert.ok(outNonTool.content.includes('"title":"doc"'));
+});
+
+// ---------- 19. 全方位 Codex / Claude Code 工具兼容、Schema 校验纠正、XML 标签与单次扁平容灾 ----------
+await test('Codex + Claude Code 全方位工具兼容（Schema 对齐/类型强转/type:custom/input_schema/tool_choice/XML/扁平容灾）', async () => {
+  // 1) Codex exec_command Schema 驱动纠正（command->cmd、类型强转、additionalProperties:false 剔除多余键）
+  const codexTools = [
+    {
+      type: 'function',
+      function: {
+        name: 'exec_command',
+        description: 'Run shell',
+        parameters: {
+          type: 'object',
+          properties: {
+            cmd: { type: 'string' },
+            login: { type: 'boolean' },
+            max_output_tokens: { type: 'integer' },
+          },
+          required: ['cmd'],
+          additionalProperties: false,
+        },
+      },
+    },
+    {
+      type: 'custom',
+      name: 'apply_patch',
+      description: 'Apply freeform patch',
+      format: { type: 'grammar', definition: 'patch text' },
+    },
+  ];
+  const outCodex = resolveToolOutput(
+    { text: '```tool_calls\n[{"name":"exec_command","arguments":{"command":"dir","login":"false","max_output_tokens":"3000","extra_junk":1}},{"name":"apply_patch","arguments":{"input":"*** Begin Patch\\n*** End Patch"}}]\n```', nativeCalls: [] },
+    { tools: codexTools, messages: [] },
+  );
+  assert.equal(outCodex.calls.length, 2);
+  assert.deepEqual(JSON.parse(outCodex.calls[0].function.arguments), { cmd: 'dir', login: false, max_output_tokens: 3000 });
+  assert.equal(outCodex.calls[1].function.name, 'apply_patch');
+
+  // 2) Claude Code input_schema (Read / Edit) + Anthropic tool_choice ({type:"any"} / {type:"tool",name} / {type:"none"})
+  const claudeTools = [
+    {
+      name: 'Read',
+      description: 'Read file',
+      input_schema: {
+        type: 'object',
+        properties: { file_path: { type: 'string' } },
+        required: ['file_path'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'Edit',
+      description: 'Edit file',
+      input_schema: {
+        type: 'object',
+        properties: {
+          file_path: { type: 'string' },
+          old_string: { type: 'string' },
+          new_string: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+    },
+  ];
+  assert.equal(extractClientTools({ tools: claudeTools }).length, 2);
+  assert.deepEqual(normalizeToolChoice({ type: 'any' }), { mode: 'required', name: null });
+  assert.deepEqual(normalizeToolChoice({ type: 'tool', name: 'Read' }), { mode: 'named', name: 'Read' });
+  assert.deepEqual(normalizeToolChoice({ type: 'none' }), { mode: 'none', name: null });
+
+  const outClaude = resolveToolOutput(
+    {
+      text: '<tool_call>{"name":"Read","arguments":{"path":"/home/user/src/a.ts"}}\n{"name":"Edit","arguments":{"path":"/home/user/src/a.ts","old_text":"foo","new_text":"bar"}}</tool_call>',
+      nativeCalls: [],
+    },
+    {
+      tools: claudeTools,
+      messages: [{ role: 'system', content: 'Primary working directory: D:\\Work\\App' }, { role: 'user', content: 'read' }],
+    },
+  );
+  assert.equal(outClaude.calls.length, 2);
+  assert.deepEqual(JSON.parse(outClaude.calls[0].function.arguments), { file_path: 'D:\\Work\\App/src/a.ts' });
+  assert.deepEqual(JSON.parse(outClaude.calls[1].function.arguments), {
+    file_path: 'D:\\Work\\App/src/a.ts',
+    old_string: 'foo',
+    new_string: 'bar',
+  });
+  assert.equal(outClaude.content, '');
+
+  // Anthropic { type: "none" } 阻止工具调用
+  const outNone = resolveToolOutput(
+    { text: 'plain answer', nativeCalls: [{ id: 'n1', name: 'Read', arguments: { file_path: 'x' } }] },
+    { tools: claudeTools, tool_choice: { type: 'none' }, messages: [] },
+  );
+  assert.equal(outNone.calls.length, 0);
+
+  // 3) 429 多轮容灾单次扁平重放（不再逐轮回放 N 次 /api/chat） + priorCallIndex 保留工具名 + 动态 toolsSig 刷新
+  const sentChats = [];
+  let failOnce = true;
+  setRequestTransport(async (cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-flat-${sentChats.length}` } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      const b = JSON.parse(opts.body);
+      sentChats.push({ cookie, mode: b.mode, input: b.messageInput });
+      if (cookie.includes('acc1') && failOnce) {
+        failOnce = false;
+        return { status: 429, headers: { 'retry-after': '10' }, text: 'rate limit' };
+      }
+      return { status: 200, headers: {}, text: makeChatPatches({ text: 'ok-done' }) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+  try {
+    const eng = createPoolEngine({
+      poolStrategy: 'round-robin',
+      staticAccounts: [
+        { email: 'a1@test', cookie: 'ory_session_1=acc1', pro: true },
+        { email: 'a2@test', cookie: 'ory_session_1=acc2', pro: true },
+      ],
+    });
+    const baseMsgs = [
+      { role: 'user', content: 'step 1' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'exec_command', arguments: '{"cmd":"echo 1"}' } }] },
+      { role: 'tool', tool_call_id: 'tc-1', content: '1' },
+      { role: 'assistant', content: 'got 1' },
+      { role: 'user', content: 'step 2' },
+    ];
+    const rFlat = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', conversation_id: 'conv-flat', tools: codexTools, messages: baseMsgs }),
+    });
+    assert.equal(rFlat.status, 200);
+    // acc1 429 一次 + acc2 只打 1 次扁平 /api/chat（共 2 次），而非逐轮回放多次
+    assert.equal(sentChats.length, 2);
+    assert.ok(sentChats[1].input.includes('对话轮次分隔'));
+
+    // 续聊仅追加 assistant + tool 结果，priorCallIndex 应自动补出 [tool_result name="exec_command" id="tc-2"]
+    const followMsgs = [
+      ...baseMsgs,
+      { role: 'assistant', content: 'ok-done', tool_calls: [{ id: 'tc-2', type: 'function', function: { name: 'exec_command', arguments: '{"cmd":"pwd"}' } }] },
+      { role: 'tool', tool_call_id: 'tc-2', content: '/tmp' },
+    ];
+    const rFollow = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', conversation_id: 'conv-flat', tools: codexTools, messages: followMsgs }),
+    });
+    assert.equal(rFollow.status, 200);
+    assert.ok(sentChats[2].input.includes('[tool_result name="exec_command" id="tc-2"'));
+
+    // 动态 tools 变化（新增 Read 工具）应触发 toolsSig 刷新重发，让模型看到新工具
+    const rDyn = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        conversation_id: 'conv-flat',
+        tools: [...codexTools, ...claudeTools],
+        messages: [...followMsgs, { role: 'assistant', content: 'ok-done' }, { role: 'user', content: 'now use Read' }],
+      }),
+    });
+    assert.equal(rDyn.status, 200);
+    assert.ok(sentChats[3].input.includes('"name":"Read"'));
+  } finally {
+    setRequestTransport(null);
+  }
 });
 
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');

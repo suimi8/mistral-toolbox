@@ -11,9 +11,10 @@ import { sendChat, foldStream, extractVisibleText } from './mistral-api.mjs';
 
 export const TOOLCALL_BLOCK_RE = /```(?:tool_calls|tool_call)[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?```/g;
 const ANY_FENCE_BLOCK_RE = /```(?:json)?[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?```/g;
+const XML_TOOLCALL_RE = /<(?:tool_call|function_call|invoke)\b[^>]*>([\s\S]*?)<\/(?:tool_call|function_call|invoke)>/gi;
 const BARE_TOOLCALL_START_RE = /[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:/g;
 
-const PLAN_CONTINUE_HINT = '[client] The [tool_result ...] messages above contain the real execution outputs from the client application. Base your response on these actual results. Do not repeat already-executed tool calls; only emit a new ```tool_calls block if additional data is still needed, otherwise reply directly in plain text.';
+const PLAN_CONTINUE_HINT = '[client] The [tool_result ...] messages above contain the real execution outputs from the client application. Base your response on these actual results. Do not repeat already-executed tool calls and never output [tool_result ...] yourself; if another function call is needed, wrap it ONLY in a ```tool_calls JSON block, otherwise reply directly in plain text.';
 
 const FABRICATE_RE = /(已创建|已写入|已保存|已读取|已执行|已运行|成功创建|成功执行|成功运行|已完成操作|操作已完成|I'?ve? (created|written|read|ran|run|executed)|I (created|wrote|ran|executed)|used my (real|actual) (tools|file|bash|shell)|\[tool_result\b)/i;
 
@@ -24,17 +25,57 @@ export function contentToText(c) {
       if (typeof p === 'string') return p;
       if (!p || typeof p !== 'object') return '';
       if (p.type === 'image_url' || p.type === 'image') return '[image]';
+      if (p.type === 'tool_use') {
+        return `[tool_use name="${p.name || ''}"]${p.input ? ` ${JSON.stringify(p.input)}` : ''}`;
+      }
+      if (p.type === 'tool_result') {
+        return `[tool_result${p.tool_use_id ? ` id="${p.tool_use_id}"` : ''}]\n${contentToText(p.content)}`;
+      }
       return p.text || p.content || '';
     }).join('');
   }
   return '';
 }
 
+export function normalizeToolChoice(tc) {
+  if (tc === 'none' || tc?.type === 'none') return { mode: 'none', name: null };
+  if (tc === 'required' || tc?.type === 'any') return { mode: 'required', name: null };
+  if (tc && typeof tc === 'object') {
+    const fnName = tc.function?.name || (tc.type === 'function' || tc.type === 'tool' ? tc.name : null);
+    if (fnName) return { mode: 'named', name: String(fnName) };
+  }
+  return { mode: 'auto', name: null };
+}
+
+export function extractClientTools(body) {
+  const rawTools = Array.isArray(body?.tools) ? body.tools : (Array.isArray(body?.functions) ? body.functions : []);
+  const out = [];
+  for (const t of rawTools) {
+    if (!t || typeof t !== 'object') continue;
+    if (t.type && t.type !== 'function' && t.type !== 'custom') continue;
+    const f = t.function || t;
+    if (!f?.name || typeof f.name !== 'string') continue;
+    let parameters = f.parameters || f.input_schema;
+    if (!parameters && t.type === 'custom') {
+      parameters = t.format
+        ? { type: 'object', properties: { input: { type: 'string', description: String(t.format?.definition || t.format?.type || 'input') } } }
+        : { type: 'object', properties: {} };
+    }
+    out.push({
+      name: f.name,
+      description: f.description || '',
+      parameters: parameters || { type: 'object', properties: {} },
+    });
+  }
+  return out;
+}
+
 /** 生成协作式工具规范（非对抗式提示，避免触发上游系统提示的“伪造网关”拒答） */
 export function renderToolsAppendix(tools, toolChoice, parallelToolCalls) {
   const fns = tools.map((t) => ({
-    type: 'function',
-    function: { name: t.name, description: t.description || '', parameters: t.parameters },
+    name: t.name,
+    ...(t.description ? { description: t.description } : {}),
+    parameters: t.parameters,
   }));
   const firstExampleName = tools[0]?.name || 'get_weather';
   const firstExampleArgs = tools[0]?.name === 'get_weather'
@@ -54,10 +95,11 @@ export function renderToolsAppendix(tools, toolChoice, parallelToolCalls) {
     '3. Do not claim an action is done, fabricate results, or output [tool_result ...] yourself before receiving [tool_result ...] from the client.',
     '4. Only reply in plain text when no listed client function call is needed (or after [tool_result ...] gives you the needed data). Avoid rich UI cards/charts when responding via this API.',
   ];
-  if (toolChoice === 'required') {
+  const tc = normalizeToolChoice(toolChoice);
+  if (tc.mode === 'required') {
     parts.push('5. REQUIRED FOR THIS TURN: You MUST output a ```tool_calls block calling at least one listed function.');
-  } else if (toolChoice && typeof toolChoice === 'object' && toolChoice.function?.name) {
-    parts.push(`5. REQUIRED FOR THIS TURN: You MUST output a \`\`\`tool_calls block calling function "${toolChoice.function.name}".`);
+  } else if (tc.mode === 'named' && tc.name) {
+    parts.push(`5. REQUIRED FOR THIS TURN: You MUST output a \`\`\`tool_calls block calling function "${tc.name}".`);
   }
   if (parallelToolCalls === false) {
     parts.push('6. LIMIT: Output at most ONE call inside the ```tool_calls array per turn.');
@@ -97,33 +139,22 @@ export function formatResponseFormatDirective(rf) {
  * 把 OpenAI messages（含 tools / assistant.tool_calls / role:"tool"）折叠成 Le Chat 轮次文本。
  */
 export function buildToolsPlan(messages, body, opts = {}) {
-  const { requireUser = true } = opts;
-  const rawTools = Array.isArray(body?.tools) ? body.tools : (Array.isArray(body?.functions) ? body.functions : []);
-  const tools = [];
-  if (body?.tool_choice !== 'none') {
-    for (const t of rawTools) {
-      if (!t || (t.type && t.type !== 'function')) continue;
-      const f = t.function || t;
-      if (!f?.name) continue;
-      tools.push({
-        name: f.name,
-        description: f.description || '',
-        parameters: f.parameters || f.input_schema || { type: 'object', properties: {} },
-      });
-    }
-  }
+  const { requireUser = true, priorCallIndex = null } = opts;
+  const tc = normalizeToolChoice(body?.tool_choice);
+  const tools = tc.mode === 'none' ? [] : extractClientTools(body);
   const hasToolCtx = messages.some((m) => (Array.isArray(m?.tool_calls) && m.tool_calls.length) || m?.role === 'tool' || m?.role === 'function');
   if (requireUser) {
     if (!tools.length && !hasToolCtx) return null;
     if (!messages.some((m) => m?.role === 'user')) return null;
   }
   const spec = tools.length ? renderToolsAppendix(tools, body?.tool_choice, body?.parallel_tool_calls) : '';
+  const toolsSig = tools.length ? createHash('sha1').update(JSON.stringify(tools)).digest('hex') : '';
   const rfDirective = formatResponseFormatDirective(body?.response_format);
   const sys = [];
   const turns = [];
   const turnContents = [];
   let pending = [];
-  const callIndex = new Map();
+  const callIndex = new Map(priorCallIndex || []);
   for (const m of messages) {
     if (!m) continue;
     if (m.role === 'system' || m.role === 'developer') {
@@ -139,8 +170,8 @@ export function buildToolsPlan(messages, body, opts = {}) {
     }
     if (m.role === 'assistant') {
       const txt = contentToText(m.content);
-      const tc = Array.isArray(m.tool_calls) && m.tool_calls.length ? echoToolCalls(m.tool_calls) : '';
-      const blk = [txt ? `[Assistant]\n${txt}` : '', tc].filter(Boolean).join('\n\n');
+      const tcStr = Array.isArray(m.tool_calls) && m.tool_calls.length ? echoToolCalls(m.tool_calls) : '';
+      const blk = [txt ? `[Assistant]\n${txt}` : '', tcStr].filter(Boolean).join('\n\n');
       if (blk) pending.push(blk);
       for (const tc2 of m.tool_calls || []) {
         if (tc2?.id) callIndex.set(tc2.id, { name: tc2.function?.name || '', arguments: tc2.function?.arguments ?? '' });
@@ -169,7 +200,7 @@ export function buildToolsPlan(messages, body, opts = {}) {
     sys.push(spec ? `${rfDirective} (Apply this JSON format to your final plain-text response when no tool call is emitted.)` : rfDirective);
   }
   const requiredHint = spec
-    ? (body?.tool_choice === 'required' || (body?.tool_choice && typeof body.tool_choice === 'object' && body.tool_choice.function?.name))
+    ? (tc.mode === 'required' || tc.mode === 'named')
       ? '\n[Reminder] Output ONLY the ```tool_calls JSON block for this request.'
       : '\n[Reminder] If using a listed client function, output ONLY the ```tool_calls JSON block and stop for [tool_result].'
     : '';
@@ -180,6 +211,7 @@ export function buildToolsPlan(messages, body, opts = {}) {
     hasSpec: !!spec,
     toolChoice: body?.tool_choice ?? 'auto',
     parallelToolCalls: body?.parallel_tool_calls,
+    toolsSig,
   };
 }
 
@@ -216,6 +248,7 @@ export function stripProtocolArtifacts(text) {
   let s = String(text ?? '');
   if (!s) return '';
   s = s.replace(/<tools_protocol>[\s\S]*?<\/tools_protocol>/gi, '');
+  s = s.replace(/<\/?(?:tool_call|function_call|invoke)\b[^>]*>/gi, '');
   s = s.replace(/^[ \t]*\[tool_result\b[^\]]*\][^\r\n]*(?:\r?\n)?/gim, '');
   s = s.replace(/^[ \t]*\[(?:Reminder|client|Assistant)\][^\r\n]*(?:\r?\n)?/gim, '');
   s = s.replace(/^[ \t]*`{1,3}[ \t]*$/gm, '');
@@ -249,7 +282,15 @@ function findBalancedJsonEnd(raw, startIdx) {
 
 function parseBlockItems(rawJson, declaredNames = null, requireDeclared = false) {
   let arr;
-  try { arr = parseLooseJson(rawJson); } catch { return []; }
+  try {
+    arr = parseLooseJson(rawJson);
+  } catch {
+    try {
+      arr = parseLooseJson(`[${String(rawJson || '').replace(/}\s*{/g, '},{')}]`);
+    } catch {
+      return [];
+    }
+  }
   if (!Array.isArray(arr)) arr = [arr];
   const cur = [];
   for (const it of arr) {
@@ -296,6 +337,18 @@ export function extractToolCalls(text, declaredNames = null) {
     content += raw.slice(last, m.index);
     last = m.index + m[0].length;
     calls.push(...cur);
+  }
+  if (!calls.length) {
+    content = '';
+    last = 0;
+    XML_TOOLCALL_RE.lastIndex = 0;
+    while ((m = XML_TOOLCALL_RE.exec(raw))) {
+      const cur = parseBlockItems(m[1], declaredNames, false);
+      if (!cur.length) continue;
+      content += raw.slice(last, m.index);
+      last = m.index + m[0].length;
+      calls.push(...cur);
+    }
   }
   if (!calls.length && declaredNames && declaredNames.size > 0) {
     content = '';
@@ -449,15 +502,16 @@ export function extractNativeToolCalls(message) {
 }
 
 export const NATIVE_NAME_ALIASES = {
-  bash: ['bash', 'shell', 'run_command', 'exec_command', 'execute_command', 'execute_bash', 'terminal', 'powershell', 'cmd'],
-  read_file: ['read_file', 'read', 'cat', 'view_file'],
+  bash: ['bash', 'shell', 'shell_command', 'run_command', 'exec_command', 'execute_command', 'execute_bash', 'terminal', 'powershell', 'cmd'],
+  read_file: ['read_file', 'read', 'cat', 'view_file', 'view', 'open_file'],
   write_file: ['write_file', 'write', 'create_file', 'save_file'],
-  edit_file: ['edit_file', 'edit', 'str_replace', 'multiedit'],
-  glob: ['glob', 'list_files', 'ls', 'find'],
-  grep: ['grep', 'search_files', 'ripgrep'],
-  web_search: ['web_search', 'search'],
-  web_fetch: ['web_fetch', 'fetch', 'open_url'],
+  edit_file: ['edit_file', 'edit', 'str_replace', 'str_replace_editor', 'replace_file_content', 'multiedit', 'apply_patch'],
+  glob: ['glob', 'list_files', 'ls', 'find', 'find_by_name', 'list_dir'],
+  grep: ['grep', 'search_files', 'ripgrep', 'grep_search', 'rg'],
+  web_search: ['web_search', 'search', 'websearch'],
+  web_fetch: ['web_fetch', 'fetch', 'open_url', 'webfetch'],
   tool_search: ['search_tool_functions', 'tool_search', 'toolsearch', 'search_tools', 'find_tools'],
+  spawn_agent: ['spawn_agent', 'agent', 'subagent', 'task', 'multi_agent_v1__spawn_agent'],
 };
 
 export function mapNativeCallToClient(nativeName, clientTools) {
@@ -590,11 +644,108 @@ export function adaptNativeArgs(nativeName, args, clientName, clientCwd) {
   return a;
 }
 
+export function normalizeCallArgs(toolDef, args, clientCwd) {
+  let a = {};
+  if (typeof args === 'string') {
+    try { a = parseLooseJson(args); } catch { a = {}; }
+  } else if (args && typeof args === 'object' && !Array.isArray(args)) {
+    a = { ...args };
+  }
+  if (!a || typeof a !== 'object' || Array.isArray(a)) a = {};
+
+  const props = toolDef?.parameters?.properties && typeof toolDef.parameters.properties === 'object'
+    ? toolDef.parameters.properties
+    : {};
+  const propKeys = Object.keys(props);
+
+  // 1) Shell 命令键对齐 & 沙盒路径改写
+  if (props.cmd && !props.command && a.cmd == null) {
+    const val = a.command ?? a.script ?? a.code;
+    if (val != null) {
+      a.cmd = rewriteSandboxPathsInCommand(String(val), clientCwd);
+      for (const k of ['command', 'script', 'code']) delete a[k];
+    }
+  } else if (props.command && !props.cmd && a.command == null) {
+    const val = a.cmd ?? a.script ?? a.code;
+    if (val != null) {
+      a.command = rewriteSandboxPathsInCommand(String(val), clientCwd);
+      for (const k of ['cmd', 'script', 'code']) delete a[k];
+    }
+  }
+  if (typeof a.cmd === 'string') a.cmd = rewriteSandboxPathsInCommand(a.cmd, clientCwd);
+  if (typeof a.command === 'string') a.command = rewriteSandboxPathsInCommand(a.command, clientCwd);
+
+  // 2) 文件路径键对齐（Codex/Claude Code file_path vs path）
+  if (props.file_path && !props.path && a.file_path == null) {
+    const p = a.path ?? a.filename ?? a.file;
+    if (p != null) {
+      a.file_path = rewriteSandboxPath(p, clientCwd);
+      for (const k of ['path', 'filename', 'file']) delete a[k];
+    }
+  } else if (props.path && !props.file_path && a.path == null) {
+    const p = a.file_path ?? a.filename ?? a.file;
+    if (p != null) {
+      a.path = rewriteSandboxPath(p, clientCwd);
+      for (const k of ['file_path', 'filename', 'file']) delete a[k];
+    }
+  }
+  if (typeof a.file_path === 'string') a.file_path = rewriteSandboxPath(a.file_path, clientCwd);
+  if (typeof a.path === 'string') a.path = rewriteSandboxPath(a.path, clientCwd);
+
+  // 3) Edit / Write / Glob / Grep 常见别名键对齐
+  if (props.old_string && a.old_string == null && (a.old_text ?? a.old) != null) {
+    a.old_string = a.old_text ?? a.old;
+    delete a.old_text; delete a.old;
+  }
+  if (props.new_string && a.new_string == null && (a.new_text ?? a.new) != null) {
+    a.new_string = a.new_text ?? a.new;
+    delete a.new_text; delete a.new;
+  }
+  if (props.content && !props.text && a.content == null && a.text != null) {
+    a.content = a.text;
+    delete a.text;
+  }
+  if (props.pattern && a.pattern == null && (a.glob ?? a.query ?? a.regex) != null) {
+    a.pattern = a.glob ?? a.query ?? a.regex;
+    delete a.glob; delete a.query; delete a.regex;
+  }
+
+  // 4) 基于 JSON Schema 的轻量标量类型纠正
+  for (const k of propKeys) {
+    if (!(k in a) || a[k] == null) continue;
+    const t = Array.isArray(props[k]?.type) ? props[k].type[0] : props[k]?.type;
+    const v = a[k];
+    if (t === 'boolean' && typeof v === 'string') {
+      if (/^true$/i.test(v)) a[k] = true;
+      else if (/^false$/i.test(v)) a[k] = false;
+    } else if ((t === 'integer' || t === 'number') && typeof v === 'string' && /^-?\d+(?:\.\d+)?$/.test(v.trim())) {
+      a[k] = Number(v.trim());
+    } else if (t === 'string' && (typeof v === 'number' || typeof v === 'boolean')) {
+      a[k] = String(v);
+    }
+  }
+
+  // 5) 严格 additionalProperties: false 时剥离未知键
+  if (toolDef?.parameters?.additionalProperties === false && propKeys.length > 0) {
+    const allowed = new Set(propKeys);
+    for (const k of Object.keys(a)) {
+      if (!allowed.has(k)) delete a[k];
+    }
+  }
+  return a;
+}
+
 export function looksLikeBrokenToolCall(text) {
   const t = String(text || '');
-  if (!/```(?:tool_calls|tool_call)/.test(t)) return false;
-  TOOLCALL_BLOCK_RE.lastIndex = 0;
-  return TOOLCALL_BLOCK_RE.exec(t) === null;
+  if (/```(?:tool_calls|tool_call)/.test(t)) {
+    TOOLCALL_BLOCK_RE.lastIndex = 0;
+    if (TOOLCALL_BLOCK_RE.exec(t) === null) return true;
+  }
+  if (/<(?:tool_call|function_call)\b/i.test(t)) {
+    XML_TOOLCALL_RE.lastIndex = 0;
+    if (XML_TOOLCALL_RE.exec(t) === null) return true;
+  }
+  return false;
 }
 
 export async function sendPlanTurn(cookie, conv, text, m, chatOpts = {}, messageFiles = undefined) {
@@ -645,7 +796,9 @@ export async function liveSendWithNudge(cookie, conv, liveText, m, opts = {}) {
   }
 
   TOOLCALL_BLOCK_RE.lastIndex = 0;
-  const hasCallsBlock = TOOLCALL_BLOCK_RE.test(String(text)) || /(?:^|\n)[ \t]*[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:/.test(String(text));
+  const hasCallsBlock = TOOLCALL_BLOCK_RE.test(String(text))
+    || /<(?:tool_call|function_call|invoke)\b/i.test(String(text))
+    || /(?:^|\n)[ \t]*[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:/.test(String(text));
   TOOLCALL_BLOCK_RE.lastIndex = 0;
 
   if (requireToolCall && !hasCallsBlock && !nativeCalls.length) {
@@ -671,25 +824,28 @@ export async function liveSendWithNudge(cookie, conv, liveText, m, opts = {}) {
 }
 
 export function resolveToolOutput(r, body) {
-  const clientTools = Array.isArray(body?.tools) ? body.tools : (Array.isArray(body?.functions) ? body.functions : []);
-  const declaredNames = new Set(clientTools.map((t) => t?.function?.name || t?.name).filter(Boolean));
+  const clientTools = extractClientTools(body);
+  const declaredNames = new Set(clientTools.map((t) => t.name).filter(Boolean));
+  const toolByName = new Map(clientTools.map((t) => [t.name, t]));
   const clientCwd = detectClientCwd(body?.messages);
   const parsed = extractToolCalls(r.text || '', declaredNames);
+  const tcMode = normalizeToolChoice(body?.tool_choice).mode;
   if (parsed.calls.length) {
     const validated = [];
     for (const c of parsed.calls) {
-      if (!declaredNames.size || declaredNames.has(c.function.name)) {
-        validated.push(c);
-        continue;
+      let finalName = c.function.name;
+      let rawArgs = {};
+      try { rawArgs = parseLooseJson(c.function.arguments); } catch { rawArgs = {}; }
+      if (declaredNames.size && !declaredNames.has(finalName)) {
+        const mappedName = mapNativeCallToClient(finalName, clientTools);
+        if (!mappedName) continue;
+        rawArgs = adaptNativeArgs(finalName, rawArgs, mappedName, clientCwd);
+        finalName = mappedName;
       }
-      const mappedName = mapNativeCallToClient(c.function.name, clientTools);
-      if (!mappedName) continue;
-      let parsedArgs = {};
-      try { parsedArgs = parseLooseJson(c.function.arguments); } catch { parsedArgs = {}; }
-      const adapted = adaptNativeArgs(c.function.name, parsedArgs, mappedName, clientCwd);
+      const normArgs = normalizeCallArgs(toolByName.get(finalName), rawArgs, clientCwd);
       validated.push({
         ...c,
-        function: { name: mappedName, arguments: normalizeArgsJson(adapted) },
+        function: { name: finalName, arguments: normalizeArgsJson(normArgs) },
       });
     }
     if (validated.length) {
@@ -697,14 +853,18 @@ export function resolveToolOutput(r, body) {
       return { calls, content: parsed.content, fromNative: false };
     }
   }
-  if (body?.tool_choice === 'none') {
+  if (tcMode === 'none') {
     return { calls: [], content: parsed.content, fromNative: false };
   }
   const mapped = [];
   for (const nc of r.nativeCalls || []) {
     const name = mapNativeCallToClient(nc.name, clientTools);
     if (!name) continue;
-    const args = adaptNativeArgs(nc.name, nc.arguments, name, clientCwd);
+    const args = normalizeCallArgs(
+      toolByName.get(name),
+      adaptNativeArgs(nc.name, nc.arguments, name, clientCwd),
+      clientCwd,
+    );
     mapped.push({
       id: nc.id,
       type: 'function',

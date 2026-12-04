@@ -1,5 +1,19 @@
 # 更新日志
 
+## [1.3.0] - 2026-12-05
+
+### 新增与全方位工具兼容升级（Codex / Claude Code / OpenCode）
+
+- **全客户端工具与选择格式兼容**：
+  - `extractClientTools` 同时支持 OpenAI `{type:"function", function:{parameters}}`、Codex `{type:"custom", name, format}`（如 `apply_patch`）与 Anthropic/Claude Code `{name, description, input_schema}`；`<tools_protocol>` 改用紧凑序列化减少大工具列表开销。
+  - `normalizeToolChoice` 统一兼容 OpenAI（`"required"`/`"none"`/`{type:"function"}`）与 Anthropic（`{type:"any"}`/`{type:"none"}`/`{type:"tool", name}`）；`contentToText` 兼容 Anthropic `tool_use` / `tool_result` 内容块。
+- **JSON Schema 驱动参数自动纠正（`normalizeCallArgs`）**：
+  - 按目标工具 Schema 自动对齐常见参数别名：`cmd` ↔ `command`/`script`/`code`、`file_path` ↔ `path`/`filename`/`file`、`old_string` ↔ `old_text`/`old`、`new_string` ↔ `new_text`/`new`、`pattern` ↔ `glob`/`query`/`regex` 等，并自动改写 `/home/user/...` 云沙盒路径。
+  - 自动纠正标量类型（如 `"false"` -> `false`、`"3000"` -> `3000`），并在声明 `additionalProperties: false` 时剔除多余字段；扩充 `spawn_agent`、`shell_command`、`view`、`apply_patch`、`find_by_name`、`grep_search` 等别名映射。
+- **全格式调用提取 + 多轮续聊与容灾加速**：
+  - 支持 ```` ```tool_calls ````、XML `<tool_call>`/`<function_call>`/`<invoke>`、```` ```json ````/无标签代码块以及裸 JSON 数组/多对象串联；未闭合 XML 标签自动触发修复催促。
+  - 429 跨号重放与历史新建对话统一折叠为单次扁平重放（不再逐轮重放 N 次 `/api/chat`）；续聊时通过 `priorCallIndex` 继承 `tool_call_id -> name/arguments`，并通过 `toolsSig` 检测工具列表动态变化自动刷新上下文。
+
 ## [1.2.2] - 2026-12-05
 
 ### 修复

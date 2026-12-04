@@ -27,6 +27,7 @@ import {
   formatResponseFormatDirective,
   buildToolsPlan,
   extractToolCalls,
+  normalizeToolChoice,
   tipHashOf,
   dropEchoIfOurs,
   makeCollector,
@@ -652,9 +653,10 @@ export function createPoolEngine(options = {}) {
     return { conv, text, reasoningText: col.reasoningFull || f.reasoningText || '' };
   }
 
-  function commitPlanTurn(conv, messages, text, nativeCalls = []) {
+  function commitPlanTurn(conv, messages, text, nativeCalls = [], toolsSig = '') {
     conv.lastReply = text;
     conv.lastNativeCalls = nativeCalls;
+    conv.toolsSig = toolsSig || '';
     conv.replied = true;
     conv.tip = { index: messages.length, hash: tipHashOf(messages) };
     return { conv, text, nativeCalls };
@@ -664,12 +666,12 @@ export function createPoolEngine(options = {}) {
     const cookie = acc.cookie;
     const turns = plan.turns;
     const turnContents = plan.turnContents || [];
-    const reqToolChoice = plan.toolChoice;
-    const requireToolCall = reqToolChoice === 'required' || (reqToolChoice && typeof reqToolChoice === 'object' && reqToolChoice.function?.name);
-    const requiredFnName = (reqToolChoice && typeof reqToolChoice === 'object') ? reqToolChoice.function?.name : null;
+    const reqTc = normalizeToolChoice(plan.toolChoice);
+    const requireToolCall = reqTc.mode === 'required' || reqTc.mode === 'named';
+    const requiredFnName = reqTc.name;
     const fileOpts = { signal: chatOpts.signal, proxy: chatOpts.proxy ?? defaultProxy };
 
-    if (flat && turns.length > 1) {
+    if (turns.length > 1) {
       const transcript = turns.join('\n\n===== 对话轮次分隔 =====\n\n');
       const flatParts = turnContents.flatMap((c) => (Array.isArray(c) ? c : []));
       const flatFiles = flatParts.length ? await resolveMessageFiles(cookie, flatParts, fileOpts) : [];
@@ -686,7 +688,7 @@ export function createPoolEngine(options = {}) {
         chatOpts,
         messageFiles: flatFiles,
       });
-      return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls), reasoningText: r.reasoningText || '' };
+      return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls, plan.toolsSig), reasoningText: r.reasoningText || '' };
     }
 
     const turn0Files = await resolveMessageFiles(cookie, turnContents[0], fileOpts);
@@ -696,32 +698,24 @@ export function createPoolEngine(options = {}) {
       ...(turn0Files.length ? { files: turn0Files } : {}),
     });
     const conv = { chatId: created.chatId, acc };
-    let lastTurnFiles = turn0Files;
-    if (turns.length > 1) {
-      await sendPlanTurn(cookie, conv, turns[0], null, chatOpts, turn0Files);
-      for (let i = 1; i < turns.length - 1; i++) {
-        const tiFiles = await resolveMessageFiles(cookie, turnContents[i], fileOpts);
-        await sendPlanTurn(cookie, conv, turns[i], null, chatOpts, tiFiles);
-      }
-      lastTurnFiles = await resolveMessageFiles(cookie, turnContents[turns.length - 1], fileOpts);
-    }
-    const r = await liveSendWithNudge(cookie, conv, turns[turns.length - 1], m, {
+    const r = await liveSendWithNudge(cookie, conv, turns[0], m, {
       canNudgeFabrication: plan.hasSpec && plan.turns.length === 1,
       requireToolCall,
       requiredFnName,
       chatOpts,
-      messageFiles: lastTurnFiles,
+      messageFiles: turn0Files,
     });
-    return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls), reasoningText: r.reasoningText || '' };
+    return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls, plan.toolsSig), reasoningText: r.reasoningText || '' };
   }
 
   async function executeTurnPlan({ plan, messages, conv, acc, m, chatOpts = {} }) {
-    const reqToolChoice = plan.toolChoice;
-    const requireToolCall = reqToolChoice === 'required' || (reqToolChoice && typeof reqToolChoice === 'object' && reqToolChoice.function?.name);
-    const requiredFnName = (reqToolChoice && typeof reqToolChoice === 'object') ? reqToolChoice.function?.name : null;
+    const reqTc = normalizeToolChoice(plan.toolChoice);
+    const requireToolCall = reqTc.mode === 'required' || reqTc.mode === 'named';
+    const requiredFnName = reqTc.name;
     const fileOpts = { signal: chatOpts.signal, proxy: chatOpts.proxy ?? defaultProxy };
 
-    if (conv?.tip) {
+    const toolsChanged = !!(plan.toolsSig && conv?.toolsSig && plan.toolsSig !== conv.toolsSig);
+    if (conv?.tip && !toolsChanged) {
       const tip = conv.tip;
       const cut = Math.min(tip.index, messages.length);
       if (cut > 0 && tipHashOf(messages, cut) === tip.hash) {
@@ -733,7 +727,19 @@ export function createPoolEngine(options = {}) {
         if (conv.lastNativeCalls?.length) {
           return executeTurnPlanFresh({ plan, messages, acc, m, flat: true, chatOpts });
         }
-        const p2 = buildToolsPlan(suffix, { tool_choice: plan.toolChoice, parallel_tool_calls: plan.parallelToolCalls, response_format: plan.responseFormat }, { requireUser: false });
+        const priorCallIndex = new Map();
+        for (const pm of messages.slice(0, tip.index)) {
+          if (pm?.role === 'assistant' && Array.isArray(pm.tool_calls)) {
+            for (const tc2 of pm.tool_calls) {
+              if (tc2?.id) priorCallIndex.set(tc2.id, { name: tc2.function?.name || '', arguments: tc2.function?.arguments ?? '' });
+            }
+          }
+        }
+        const p2 = buildToolsPlan(
+          suffix,
+          { tool_choice: plan.toolChoice, parallel_tool_calls: plan.parallelToolCalls, response_format: plan.responseFormat },
+          { requireUser: false, priorCallIndex },
+        );
         if (p2 && p2.turns.length === 1) {
           const p2Files = await resolveMessageFiles(acc.cookie, p2.turnContents?.[0], fileOpts);
           const r = await liveSendWithNudge(acc.cookie, conv, p2.turns[0], m, {
@@ -743,7 +749,7 @@ export function createPoolEngine(options = {}) {
             chatOpts,
             messageFiles: p2Files,
           });
-          return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls), reasoningText: r.reasoningText || '' };
+          return { ...commitPlanTurn(conv, messages, r.text, r.nativeCalls, plan.toolsSig || conv.toolsSig), reasoningText: r.reasoningText || '' };
         }
         if (!p2) {
           return { conv, text: conv.lastReply || '', nativeCalls: conv.lastNativeCalls || [], reasoningText: '', replay: true };
