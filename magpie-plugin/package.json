@@ -8,10 +8,12 @@
     "index.mjs",
     "src",
     "tools",
+    "test",
     "selftest.mjs",
     "gateway_e2e.mjs",
     "mcp-call.mjs",
     "README.md",
+    "LICENSE",
     "package.json"
   ],
   "bin": {

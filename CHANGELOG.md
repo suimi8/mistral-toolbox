@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.2.0] - 2026-12-05
+
+### 新增
+
+- 新增完整零依赖 [Magpie](https://github.com/yetone/magpie) / OpenCode 插件目录 `magpie-plugin/`（`magpie-provider-mistral-pool` v1.0.0，支持 Node ≥ 18 与 Bun），并在 Release 提供独立成品压缩包：
+  - **Pro + Free 全量入池与混合轮询**：Free 与 Pro 统一写入 `accounts.json` 参与调度，支持在 Magpie UI 开关（`round_robin_all`）与控制台随时切换「混合轮询 / Pro 优先」；新注册账号自动并入顶部「Le Chat 池」总池行。
+  - **内置浏览器注册控制台（OAuth `/panel`）**：可视化填写与测试 **肥猫猫邮箱 Token**（`feimao_tokens.txt`）、管理卡池 `cards.txt`、支持 **「以邮箱创建不出来停止」** 与固定数量模式、实时进度条与日志流、手动停止与现有 Free 批量升 Pro。
+  - **双模式架构与完整兼容**：本地 HTTP 反代（端口不可用时自动在插件进程内无缝接管账号池） + 零端口 Cookie 直连；支持多模态图片上传、`<tools_protocol>` 函数调用、Vibe 原生工具桥、`6200` 限流短冷却与分档月度额度窗口。
+  - **独立 CLI 与 Agent 工具**：`tools/register.mjs`、`tools/inspect-pool.mjs`、`tools/import-accounts.mjs` 与 `mistral_register` / `mistral_pool_status`。
+
 ## [1.1.0] - 2026-11-26
 
 ### 新增
@@ -31,5 +41,6 @@
 
 - 首个公开发布版：批量注册、卡池管理、卡号 Luhn 校验、账号库、Pro 检测、额度体检、OpenAI 兼容对话反代（含 tools / function calling）、用量看板、临时邮箱 Token 池、Vibe 桌面端账号一键切换。
 
+[1.2.0]: https://github.com/suimi8/mistral-toolbox/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/suimi8/mistral-toolbox/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/suimi8/mistral-toolbox/tree/v1.0.0

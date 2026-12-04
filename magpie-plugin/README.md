@@ -44,6 +44,15 @@
 
 ### 1. 安装插件到 Magpie
 
+**方式 A（推荐）：从 GitHub Releases 下载成品包直接安装**
+1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-1.0.0.zip`（或 `.tgz`）。
+2. 解压后执行：
+   ```sh
+   magpie plugin add ./magpie-provider-mistral-pool
+   ```
+
+**方式 B：从源码仓库安装**
+
 ```sh
 git clone https://github.com/suimi8/mistral-toolbox.git
 magpie plugin add ./mistral-toolbox/magpie-plugin
