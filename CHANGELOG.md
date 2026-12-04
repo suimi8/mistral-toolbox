@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.3.1] - 2026-12-05
+
+### 修复
+
+- **畸形工具调用 JSON 自动结构化修复（`repairToolCallJson`）与失败催促**：
+  - 修复模型在超长 PowerShell / Windows 路径参数中同时出现「未转义 Windows 反斜杠（如 `D:\Desktop\...`、`src\data\...`）」「未转义内嵌双引号（如 `"rb"`、`"SDL2.dll", "SDL2_image.dll"`、`{"rn"}else{"n"}`）」以及「`arguments` 对象缺失闭合右花括号 `}`」导致的 JSON 解析失败和原文泄漏。
+  - 修复 `extractToolCalls` 在数组内某项缺少 `}` 时括号扫描提前截断并遗漏后续调用的问题；修复拼接 `{...}\n{...}` 多对象 JSON 的兼容解析。
+  - 升级 `looksLikeBrokenToolCall`：对半截断（不以 `]`/`}` 结尾）或彻底无法解析的工具调用自动触发催促重发，不再把坏 JSON 原文透传给 Codex/Claude 客户端。
+
 ## [1.3.0] - 2026-12-05
 
 ### 新增与全方位工具兼容升级（Codex / Claude Code / OpenCode）

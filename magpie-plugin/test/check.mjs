@@ -28,6 +28,7 @@ import {
   buildToolsPlan,
   detectClientCwd,
   extractClientTools,
+  looksLikeBrokenToolCall,
   mapNativeCallToClient,
   normalizeCallArgs,
   normalizeToolChoice,
@@ -1560,6 +1561,56 @@ await test('Codex + Claude Code 全方位工具兼容（Schema 对齐/类型强�
   } finally {
     setRequestTransport(null);
   }
+});
+
+// ---------- 20. 畸形工具调用 JSON 自动修复（未转义反斜杠/内嵌双引号/缺闭合右花括号）+ 半截断催促 ----------
+await test('tools-bridge 自动修复 Codex 真实畸形裸 JSON（反斜杠/内嵌引号/缺右花括号）并拦截半截断 JSON', async () => {
+  const codexTools = [
+    {
+      type: 'function',
+      function: {
+        name: 'exec_command',
+        parameters: {
+          type: 'object',
+          properties: {
+            cmd: { type: 'string' },
+            login: { type: 'boolean' },
+            max_output_tokens: { type: 'integer' },
+            shell: { type: 'string' },
+            workdir: { type: 'string' },
+          },
+        },
+      },
+    },
+  ];
+
+  // 还原真实失败现场：含未转义 Windows 反斜杠、未转义内嵌双引号、缺失闭合 }
+  const d1 = 'D:\\Desktop\\TD_backup_20261205_024436';
+  const d2 = 'D:\\Desktop\\基于SDL的二维实时防御策略游戏设计与开发';
+  const f1 = 'src\\data\\ConfigLoader.cpp';
+  const f2 = 'src\\audio\\AudioManager.cpp';
+  const realBrokenPayload = '[{"name":"exec_command","arguments":{"cmd":"$ErrorActionPreference=\'Stop\'; $bk=\'' + d1 + '\'; foreach($rel in @(\'' + f1 + '\',\'' + f2 + '\')){ Copy-Item -LiteralPath (Join-Path $bk $rel) -Destination $rel -Force }; SDL_RWops* rw = SDL_RWFromFile(path.c_str(), "rb"); Write-Host \'AudioManager repatched\'","login":false,"max_output_tokens":2000,"shell":"powershell","workdir":"' + d2 + '"},{"name":"exec_command","arguments":{"cmd":"$old=\'list(APPEND CMAKE_PREFIX_PATH "C:/Program Files/msys64/ucrt64")\'; Write-Host \'CMakeLists patched\'","login":false,"max_output_tokens":2000,"shell":"powershell","workdir":"D:\\\\Desktop\\\\基于SDL的二维实时防御策略游戏设计与开发"}},{"name":"exec_command","arguments":{"cmd":"foreach ($need in "SDL2.dll", "SDL2_image.dll", "SDL2_ttf.dll", "SDL2_mixer.dll") { if($t.Contains("rn")){"rn"}else{"n"} }; Write-Host \'package.ps1 patched\'","login":false,"max_output_tokens":2000,"shell":"powershell","workdir":"' + d2 + '"},{"name":"exec_command","arguments":{"cmd":"Write-Host \'PlayScene.h dead members removed\'","login":false,"max_output_tokens":1000,"shell":"powershell","workdir":"' + d2 + '"}]';
+
+  const out = resolveToolOutput({ text: realBrokenPayload, nativeCalls: [] }, { tools: codexTools, messages: [] });
+  assert.equal(out.calls.length, 4, `expected 4 repaired calls, got ${out.calls.length} content=${out.content}`);
+  assert.equal(out.content, '');
+  for (let i = 0; i < 4; i++) {
+    assert.equal(out.calls[i].function.name, 'exec_command');
+    const args = JSON.parse(out.calls[i].function.arguments);
+    assert.equal(args.login, false);
+    assert.equal(args.shell, 'powershell');
+    assert.ok(String(args.workdir).includes('基于SDL的二维实时防御策略游戏设计与开发'), `i=${i} workdir=${args.workdir}`);
+  }
+  const args0 = JSON.parse(out.calls[0].function.arguments);
+  assert.ok(args0.cmd.includes('SDL_RWFromFile(path.c_str(), "rb")'), `args0.cmd=${args0.cmd}`);
+  assert.ok(args0.cmd.includes('TD_backup_20261205_024436'), `args0.cmd=${args0.cmd}`);
+  const args2 = JSON.parse(out.calls[2].function.arguments);
+  assert.ok(args2.cmd.includes('"SDL2.dll", "SDL2_image.dll"'), `args2.cmd=${args2.cmd}`);
+
+  // 半截断输出（流中途被截断、不以 ] / } 结尾）必须被 looksLikeBrokenToolCall 拦截触发重试
+  const truncated = '[{"name":"exec_command","arguments":{"cmd":"halfway cut off';
+  assert.equal(looksLikeBrokenToolCall(truncated), true);
+  assert.equal(looksLikeBrokenToolCall(realBrokenPayload), false);
 });
 
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');

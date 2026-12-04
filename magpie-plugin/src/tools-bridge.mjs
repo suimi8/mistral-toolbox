@@ -215,13 +215,169 @@ export function buildToolsPlan(messages, body, opts = {}) {
   };
 }
 
+function isValidJsonEscape(str, idx) {
+  const nx = str[idx + 1];
+  if (!nx) return false;
+  if ('"\\/bfnrt'.includes(nx)) return true;
+  if (nx === 'u') return /^[0-9a-fA-F]{4}$/.test(str.slice(idx + 2, idx + 6));
+  return false;
+}
+
+function looksLikeJsonValueEnd(str, nextIdx) {
+  let i = nextIdx;
+  while (i < str.length && ' \t\r\n'.includes(str[i])) i++;
+  if (i >= str.length) return true;
+  if (str[i] === ',') {
+    const rest = str.slice(i);
+    return /^,[ \t\r\n]*(?:"[A-Za-z_][A-Za-z0-9_.-]*"[ \t\r\n]*:|\{[ \t\r\n]*"(?:name|function)"\s*:|}|])/.test(rest);
+  }
+  if (str[i] === '}' || str[i] === ']') {
+    let j = i;
+    while (j < str.length && ' \t\r\n}]'.includes(str[j])) j++;
+    if (j >= str.length) return true;
+    const rest = str.slice(j);
+    if (/^,[ \t\r\n]*(?:"[A-Za-z_][A-Za-z0-9_.-]*"[ \t\r\n]*:|\{[ \t\r\n]*"(?:name|function)"\s*:|}|])/.test(rest)) return true;
+    if (/^\{\s*"(?:name|function)"\s*:/.test(rest)) return true;
+    return false;
+  }
+  return false;
+}
+
+export function repairToolCallJson(rawStr) {
+  const s = String(rawStr ?? '').trim();
+  if (!s) return s;
+  let out = '';
+  const stack = [];
+  let inStr = false;
+  let isKeyStr = false;
+  let i = 0;
+
+  while (i < s.length) {
+    const ch = s[i];
+    if (inStr) {
+      if (ch === '\\') {
+        if (isValidJsonEscape(s, i)) {
+          if (s[i + 1] === 'u') {
+            out += s.slice(i, i + 6);
+            i += 6;
+          } else {
+            out += s.slice(i, i + 2);
+            i += 2;
+          }
+        } else {
+          out += '\\\\';
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === '\r') { out += '\\r'; i++; continue; }
+      if (ch === '\n') { out += '\\n'; i++; continue; }
+      if (ch === '\t') { out += '\\t'; i++; continue; }
+      if (ch === '"') {
+        let j = i + 1;
+        while (j < s.length && ' \t\r\n'.includes(s[j])) j++;
+        const closes = isKeyStr ? s[j] === ':' : looksLikeJsonValueEnd(s, i + 1);
+        if (closes) {
+          out += '"';
+          inStr = false;
+          if (isKeyStr && stack.length && stack[stack.length - 1].ch === '{') {
+            stack[stack.length - 1].expectKey = false;
+          }
+        } else {
+          out += '\\"';
+        }
+        i++;
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      const top = stack[stack.length - 1];
+      isKeyStr = !!(top && top.ch === '{' && top.expectKey);
+      inStr = true;
+      out += '"';
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      stack.push({ ch: '{', expectKey: true });
+      out += '{';
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      stack.push({ ch: '[', expectKey: false });
+      out += '[';
+      i++;
+      continue;
+    }
+    if (ch === ':') {
+      if (stack.length && stack[stack.length - 1].ch === '{') stack[stack.length - 1].expectKey = false;
+      out += ':';
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      if (stack.length >= 2 && stack[0].ch === '[') {
+        const rest = s.slice(i + 1).trimStart();
+        if (/^\{\s*"(?:name|function)"\s*:/.test(rest)) {
+          while (stack.length > 1 && stack[stack.length - 1].ch === '{') {
+            stack.pop();
+            out += '}';
+          }
+        }
+      }
+      if (stack.length && stack[stack.length - 1].ch === '{') stack[stack.length - 1].expectKey = true;
+      out += ',';
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      if (stack.length && stack[stack.length - 1].ch === '{') {
+        stack.pop();
+        out += '}';
+      }
+      i++;
+      continue;
+    }
+    if (ch === ']') {
+      while (stack.length > 1 && stack[stack.length - 1].ch === '{') {
+        stack.pop();
+        out += '}';
+      }
+      if (stack.length && stack[stack.length - 1].ch === '[') {
+        stack.pop();
+        out += ']';
+      }
+      i++;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+
+  if (inStr) out += '"';
+  while (stack.length) {
+    const f = stack.pop();
+    out += f.ch === '{' ? '}' : ']';
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
 function parseLooseJson(str) {
   const s = String(str ?? '').trim();
   if (!s) throw new Error('empty');
   try {
     return JSON.parse(s);
   } catch {
-    return JSON.parse(s.replace(/,\s*([}\]])/g, '$1'));
+    try {
+      return JSON.parse(s.replace(/,\s*([}\]])/g, '$1'));
+    } catch {
+      return JSON.parse(repairToolCallJson(s));
+    }
   }
 }
 
@@ -281,14 +437,26 @@ function findBalancedJsonEnd(raw, startIdx) {
 }
 
 function parseBlockItems(rawJson, declaredNames = null, requireDeclared = false) {
-  let arr;
-  try {
-    arr = parseLooseJson(rawJson);
-  } catch {
+  const s = String(rawJson ?? '').trim();
+  if (!s) return [];
+  let arr = null;
+  const candidates = [s, s.replace(/,\s*([}\]])/g, '$1')];
+  if (!s.startsWith('[') && /\}\s*\{/.test(s)) {
+    const wrapped = `[${s.replace(/}\s*{/g, '},{')}]`;
+    candidates.push(wrapped, wrapped.replace(/,\s*([}\]])/g, '$1'));
+  }
+  for (const c of candidates) {
+    try { arr = JSON.parse(c); break; } catch {}
+  }
+  if (!arr) {
     try {
-      arr = parseLooseJson(`[${String(rawJson || '').replace(/}\s*{/g, '},{')}]`);
+      arr = JSON.parse(repairToolCallJson(s));
     } catch {
-      return [];
+      try {
+        arr = JSON.parse(repairToolCallJson(`[${s.replace(/}\s*{/g, '},{')}]`));
+      } catch {
+        return [];
+      }
     }
   }
   if (!Array.isArray(arr)) arr = [arr];
@@ -368,9 +536,14 @@ export function extractToolCalls(text, declaredNames = null) {
     BARE_TOOLCALL_START_RE.lastIndex = 0;
     while ((m = BARE_TOOLCALL_START_RE.exec(raw))) {
       if (m.index < last) continue;
-      const endIdx = findBalancedJsonEnd(raw, m.index);
+      let endIdx = findBalancedJsonEnd(raw, m.index);
+      if (endIdx < 0 || /^[ \t\r\n]*,/.test(raw.slice(endIdx + 1))) {
+        const tailClose = raw[m.index] === '[' ? raw.lastIndexOf(']') : Math.max(raw.lastIndexOf(']'), raw.lastIndexOf('}'));
+        if (tailClose > m.index) endIdx = tailClose;
+      }
       if (endIdx < 0) continue;
-      const cur = parseBlockItems(raw.slice(m.index, endIdx + 1), declaredNames, true);
+      const slice = raw.slice(m.index, endIdx + 1);
+      const cur = parseBlockItems(slice, declaredNames, true);
       if (!cur.length) continue;
       content += raw.slice(last, m.index);
       last = endIdx + 1;
@@ -740,10 +913,24 @@ export function looksLikeBrokenToolCall(text) {
   if (/```(?:tool_calls|tool_call)/.test(t)) {
     TOOLCALL_BLOCK_RE.lastIndex = 0;
     if (TOOLCALL_BLOCK_RE.exec(t) === null) return true;
+    const extracted = extractToolCalls(t);
+    if (!extracted.calls.length) return true;
   }
   if (/<(?:tool_call|function_call)\b/i.test(t)) {
     XML_TOOLCALL_RE.lastIndex = 0;
     if (XML_TOOLCALL_RE.exec(t) === null) return true;
+    const extracted = extractToolCalls(t);
+    if (!extracted.calls.length) return true;
+  }
+  if (/(?:^|\n)[ \t]*[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:[\s\S]*"(?:arguments|parameters)"[ \t\r\n]*:/.test(t)) {
+    const startMatch = BARE_TOOLCALL_START_RE.exec(t);
+    BARE_TOOLCALL_START_RE.lastIndex = 0;
+    if (startMatch) {
+      const candidate = t.slice(startMatch.index).trimEnd();
+      if (!candidate.endsWith(']') && !candidate.endsWith('}')) return true;
+      const parsed = parseBlockItems(candidate, null, false);
+      if (!parsed.length) return true;
+    }
   }
   return false;
 }
@@ -789,7 +976,7 @@ export async function liveSendWithNudge(cookie, conv, liveText, m, opts = {}) {
     m && (m.ttftAt = 0);
     r = await sendPlanTurn(
       cookie, conv,
-      '[client] Your previous reply was empty or had an unclosed ```tool_calls code block. Please reply cleanly: output either a complete ```tool_calls JSON block or a plain text answer.',
+      '[client] Your previous reply was empty or contained unclosed/malformed tool call JSON (e.g. unescaped quotes/backslashes or missing closing braces). Please re-emit ONLY a valid ```tool_calls JSON block with properly escaped strings, or a plain text answer.',
       m, chatOpts,
     );
     return r;
