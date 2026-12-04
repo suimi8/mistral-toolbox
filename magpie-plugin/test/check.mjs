@@ -1180,5 +1180,93 @@ await test('自动注册全流程（Free 直接入池 / Pro 绑卡入池 / 绑�
   }
 });
 
+// ---------- 15. 反代进程中途退出（ECONNREFUSED）时自愈：重放到进程内账号池 ----------
+await test('本地反代中途退出后请求自动由进程内账号池接管（不再 502 ECONNREFUSED）', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mistral-heal-'));
+  writeFileSync(join(tmp, 'accounts.json'), JSON.stringify({
+    'p@test': { email: 'p@test', valid: true, pro: true, session: { cookies: { ory_session_1: 'heal1' } } },
+  }));
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'chat-heal' } } } }]) };
+    }
+    if (opts.path === '/api/chat') return { status: 200, headers: {}, text: makeChatPatches({ text: 'healed-ok' }) };
+    return { status: 404, headers: {}, text: '' };
+  });
+  // 先起一个假反代让 loader 认为 up，随后关闭模拟进程退出
+  const fake = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"status":"ok"}'); });
+  await new Promise((r) => fake.listen(0, '127.0.0.1', r));
+  const port = fake.address().port;
+  try {
+    const hooks = await MistralPoolPlugin({}, { autoStart: false, projectDir: tmp, liveQuotaProbe: false });
+    const loader = await hooks.auth.loader(async () => ({
+      type: 'api', key: 'k', metadata: { baseURL: `http://127.0.0.1:${port}`, projectDir: tmp },
+    }));
+    assert.equal(loader.baseURL, `http://127.0.0.1:${port}/v1`);
+    await new Promise((r) => fake.close(r));
+    const r = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mistral-large-4-0', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).choices[0].message.content, 'healed-ok');
+  } finally {
+    setRequestTransport(null);
+    try { fake.close(); } catch {}
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------- 16. round-robin 遇 Free 429 优先切 Pro + 非全池冷却截断 retry-after ----------
+await test('round-robin 下 Free 429 切 Pro 重试成功且未全池冷却时 retry-after<=5', async () => {
+  const mkAccs = (nFree, withPro) => [
+    ...Array.from({ length: nFree }, (_, i) => ({ email: `f${i}@test`, cookie: `ory_session_1=f${i}`, pro: false })),
+    ...(withPro ? [{ email: 'pro-rescue@test', cookie: 'ory_session_1=prorescue', pro: true }] : []),
+  ];
+
+  // A) 第一个命中 Free 触发 429 + retry-after: 3600 后，preferProRetry 直接切到末尾的 Pro 账号成功（不挨个撞完其余 6 个 Free）
+  const callsA = [];
+  setRequestTransport(async (cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      callsA.push(cookie);
+      if (!cookie.includes('prorescue')) return { status: 429, headers: { 'retry-after': '3600' }, text: 'rate limit' };
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'chat-pro' } } } }]) };
+    }
+    if (opts.path === '/api/chat') return { status: 200, headers: {}, text: makeChatPatches({ text: 'pro-rescued' }) };
+    return { status: 404, headers: {}, text: '' };
+  });
+  try {
+    const engA = createPoolEngine({ poolStrategy: 'round-robin', staticAccounts: mkAccs(7, true) });
+    const rA = await engA.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(rA.status, 200);
+    const jA = await rA.json();
+    assert.equal(jA.account, 'pro-rescue@test');
+    assert.equal(jA.choices[0].message.content, 'pro-rescued');
+    assert.equal(callsA.length, 2);
+
+    // B) 12 个账号中前 10 次重试皆 429（retry-after: 3600），因池内仍有 2 个未冷却账号，对外 retry-after 不得超过 5s
+    setRequestTransport(async (_cookie, opts) => {
+      if (opts.path.startsWith('/api/trpc/message.newChat')) {
+        return { status: 429, headers: { 'retry-after': '3600' }, text: 'rate limit' };
+      }
+      return { status: 404, headers: {}, text: '' };
+    });
+    const engB = createPoolEngine({ poolStrategy: 'round-robin', staticAccounts: mkAccs(12, false) });
+    const rB = await engB.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(rB.status, 429);
+    const ra = Number(rB.headers.get('retry-after'));
+    assert.ok(ra >= 1 && ra <= 5, `expected retry-after <= 5, got ${ra}`);
+  } finally {
+    setRequestTransport(null);
+  }
+});
+
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
 console.log(`\n===== 离线单测完成：${pass} 通过 / ${process.exitCode ? 1 : 0} 失败 =====`);

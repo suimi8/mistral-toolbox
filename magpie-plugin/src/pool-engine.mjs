@@ -422,12 +422,12 @@ export function createPoolEngine(options = {}) {
     watchTimers = [];
   }
 
-  function pickAccount(prefer, excludeEmails = null) {
+  function pickAccount(prefer, excludeEmails = null, { preferPro = false } = {}) {
     const now = Date.now();
     if (prefer && !prefer.authFailed && prefer.blockedUntil <= now && !excludeEmails?.has(prefer.email)) {
       return prefer;
     }
-    if (poolStrategy === 'round-robin') {
+    if (poolStrategy === 'round-robin' && !preferPro) {
       const group = pool.filter((a) => !a.authFailed && a.blockedUntil <= now && !excludeEmails?.has(a.email));
       if (!group.length) return null;
       const acc = group[rrCursor % group.length];
@@ -774,14 +774,15 @@ export function createPoolEngine(options = {}) {
     const cachedChars = Math.max(0, promptChars - newInputChars);
 
     const tried = new Set();
-    const maxAttempts = Math.min(Math.max(pool.length, 1), 6);
+    const maxAttempts = Math.min(Math.max(pool.length, 1), 10);
     let lastError = null;
+    let preferProRetry = false;
     const isNativeFollowUp = !!(conv?.lastNativeCalls?.length);
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const acc = attempt === 0 && conv?.acc && !conv.acc.authFailed && conv.acc.blockedUntil <= Date.now()
         ? conv.acc
-        : pickAccount(attempt === 0 ? conv?.acc : null, tried);
+        : pickAccount(attempt === 0 ? conv?.acc : null, tried, { preferPro: preferProRetry });
       if (!acc) {
         if (lastError) throw lastError;
         const futureBlocks = pool.filter((a) => !a.authFailed && a.blockedUntil > Date.now()).map((a) => a.blockedUntil);
@@ -840,6 +841,7 @@ export function createPoolEngine(options = {}) {
         if (hasSentOutput()) throw e; // 已向客户端下发正文字节，不再切换账号重放
 
         if (e.rateLimited || e.status === 429) {
+          if (!acc.pro) preferProRetry = true;
           if (pool.length > 1) blockAccount(acc, e.retryAfter, '限速');
           conversations.delete(key);
           continue;
@@ -1061,10 +1063,14 @@ export function createPoolEngine(options = {}) {
       console.log(`[反代错误] ${e.message}`);
       record(false, null, null, e.message);
       const { code, type } = errorHttpMeta(e);
+      const stillAvail = pool.length > 1 && pool.some((a) => !a.authFailed && a.blockedUntil <= Date.now());
+      const outRetryAfter = stillAvail
+        ? Math.min(Math.max(1, Number(e.retryAfter) || 5), 5)
+        : Math.min(Math.max(1, Number(e.retryAfter) || 60), 300);
       const payload = JSON.stringify({ error: { message: e.message, type, cf_challenged: e.cfChallenged === true } });
       if (stream) {
         if (!committed) {
-          sink.writeHead(code, { 'content-type': 'application/json', 'retry-after': String(e.retryAfter || 60) });
+          sink.writeHead(code, { 'content-type': 'application/json', 'retry-after': String(outRetryAfter) });
           sink.end(payload);
         } else {
           sink.write(`data: ${payload}\n\n`);
@@ -1072,7 +1078,7 @@ export function createPoolEngine(options = {}) {
           sink.end();
         }
       } else {
-        sink.writeHead(code, { 'content-type': 'application/json', 'retry-after': String(e.retryAfter || 60) });
+        sink.writeHead(code, { 'content-type': 'application/json', 'retry-after': String(outRetryAfter) });
         sink.end(payload);
       }
     }

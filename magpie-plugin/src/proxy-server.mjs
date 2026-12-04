@@ -77,7 +77,10 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
   };
 
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    req.on('error', () => {});
+    res.on('error', () => {});
+    try {
+      const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const p = url.pathname.replace(/\/+$/, '') || '/';
 
     res.setHeader('access-control-allow-origin', '*');
@@ -168,7 +171,22 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
       end: (chunk) => { if (!res.writableEnded) res.end(chunk); },
     };
 
-    await engine.handleChatCompletion(body, sink, { signal: ctl.signal });
+      await engine.handleChatCompletion(body, sink, { signal: ctl.signal });
+    } catch (err) {
+      console.log(`[反代请求异常] ${err?.message || err}`);
+      try {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: String(err?.message || err), type: 'server_error' } }));
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      } catch {}
+    }
+  });
+
+  server.on('clientError', (_err, socket) => {
+    try { if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch {}
   });
 
   if (!opts.noExitOnError) {
@@ -208,4 +226,12 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
 import { fileURLToPath } from 'node:url';
 import { resolve as resolvePath } from 'node:path';
 const isMain = process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) startProxyServer();
+if (isMain) {
+  process.on('unhandledRejection', (err) => {
+    console.log(`[反代未捕获异步异常] ${err?.stack || err}`);
+  });
+  process.on('uncaughtException', (err) => {
+    console.log(`[反代未捕获异常] ${err?.stack || err}`);
+  });
+  startProxyServer();
+}

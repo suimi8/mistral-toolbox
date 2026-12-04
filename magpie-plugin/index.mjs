@@ -831,6 +831,10 @@ export const MistralPoolPlugin = async (_input, options) => {
           }
         }
         await syncPoolStrategy(base, key, dir, null);
+        const isConnErr = (e) => {
+          const s = `${e?.code || ''} ${e?.cause?.code || ''} ${e?.message || ''}`;
+          return /ECONNREFUSED|ConnectionRefused|Unable to connect|ECONNRESET|socket hang up|fetch failed/i.test(s);
+        };
         return {
           baseURL: `${base}/v1`,
           ...(key ? { apiKey: key } : {}),
@@ -841,13 +845,44 @@ export const MistralPoolPlugin = async (_input, options) => {
               headers.set('authorization', `Bearer ${key}`);
               headers.set('x-api-key', key);
             }
-            let effectiveInit = init;
-            if (process.env.MAGPIE_MISTRAL_DEBUG) {
-              const { bodyText, nextInit } = await extractBodyTextSafe(input, init);
-              effectiveInit = nextInit;
-              if (bodyText) dumpDebugRequest(input, bodyText);
+            // 先把请求体固化成字符串，便于反代进程意外退出时重放（重启反代或进程内接管）
+            const { bodyText, nextInit } = await extractBodyTextSafe(input, init);
+            const effectiveInit = { ...(nextInit || {}) };
+            if (input instanceof Request) {
+              if (!effectiveInit.method) effectiveInit.method = input.method;
+              if (effectiveInit.body == null && bodyText) effectiveInit.body = bodyText;
+              if (!effectiveInit.signal && input.signal) effectiveInit.signal = input.signal;
+            } else if (typeof bodyText === 'string' && bodyText && effectiveInit.body != null && typeof effectiveInit.body !== 'string') {
+              effectiveInit.body = bodyText;
             }
-            const res = await fetch(input, { ...effectiveInit, headers });
+            if (process.env.MAGPIE_MISTRAL_DEBUG && bodyText) dumpDebugRequest(input, bodyText);
+            const urlStr = input instanceof Request ? input.url : String(input);
+            let res;
+            try {
+              res = await fetch(urlStr, { ...effectiveInit, headers });
+            } catch (e) {
+              if (!isConnErr(e) || effectiveInit?.signal?.aborted) throw e;
+              // 本地反代进程已退出（常见于 Magpie 插件宿主重启时子进程被一并回收）：
+              // 1) 尝试立即重新拉起后重放；2) 仍不可达则在插件进程内接管账号池处理本次请求
+              let revived = false;
+              if (opts.autoStart !== false) {
+                try { revived = await ensureUp(base, dir, true, spawnOpts, key); } catch {}
+              }
+              if (revived) {
+                try {
+                  res = await fetch(urlStr, { ...effectiveInit, headers });
+                } catch (e2) {
+                  if (!isConnErr(e2)) throw e2;
+                }
+              }
+              if (!res) {
+                const eng = opts.fallbackInProcess !== false ? getInProcessPoolEngine(dir, a?.metadata) : null;
+                if (!eng) throw e;
+                console.log('[mistral-pool] 本地反代不可达，已在插件进程内接管账号池处理请求');
+                const path = (() => { try { return new URL(urlStr).pathname; } catch { return '/v1/chat/completions'; } })();
+                res = await eng.handleFetch(`${DIRECT_VIRTUAL_BASE}${path}`, { ...effectiveInit, headers });
+              }
+            }
             if (res.status === 401) {
               const h = new Headers(res.headers);
               h.set('x-magpie-sign-in', 'expired');
