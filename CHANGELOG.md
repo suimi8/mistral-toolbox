@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.3.2] - 2026-12-05
+
+### 修复
+
+- **拦截 Le Chat 网页端「无法访问本地文件系统 / 请切换 Vibe 桌面端」拒答并自动催促重发**：
+  - 修复在 `client_profile=web` 形态下，上游 Le Chat 系统提示词压过 `<tools_protocol>`、导致模型直接回复「当前网页端我无法访问你的文件系统，请从 Vibe 桌面端发起对话」而未发出 `tool_calls` 的问题。
+  - 在 `renderToolsAppendix` 第 2 条明确禁止声明无法访问本地文件或要求用户切换 Vibe 桌面端；新增 `LOCAL_REFUSAL_RE` 检测中英文同类拒答，并在 `executeTurnPlanFresh` / `executeTurnPlan` 全部调用点传入 `hasSpec`，无论单轮、多轮还是容灾扁平重放都能自动拦截拒答并催促立即发出真实 ```` ```tool_calls ````。
+
 ## [1.3.1] - 2026-12-05
 
 ### 修复

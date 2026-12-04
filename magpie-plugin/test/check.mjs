@@ -1613,5 +1613,59 @@ await test('tools-bridge 自动修复 Codex 真实畸形裸 JSON（反斜杠/内
   assert.equal(looksLikeBrokenToolCall(realBrokenPayload), false);
 });
 
+// ---------- 21. 拦截「当前网页端无法访问本地文件系统 / 请用 Vibe 桌面端」拒答并自动催促重试 ----------
+await test('拦截 web 端「无法访问本地文件系统 / 请切换 Vibe 桌面端」拒答并自动催促发出 tool_calls', async () => {
+  const codexTools = [
+    { type: 'function', function: { name: 'exec_command', description: 'run', parameters: { type: 'object', properties: { cmd: { type: 'string' } } } } },
+  ];
+  let chatSeq = 0;
+  let sawNudge = false;
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-refusal-${chatSeq}` } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      chatSeq++;
+      const b = JSON.parse(opts.body);
+      if (String(b.messageInput || '').includes('Do NOT say you cannot access local files')) {
+        sawNudge = true;
+        return { status: 200, headers: {}, text: makeChatPatches({ text: '```tool_calls\n[{"name":"exec_command","arguments":{"cmd":"dir"}}]\n```' }) };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: makeChatPatches({ text: '需要我直接在你电脑上排查的话，请从 Vibe 桌面端发起对话（当前网页端我无法访问你的文件系统）。' }),
+      };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+  try {
+    const eng = createPoolEngine({ staticAccounts: [{ email: 'u@test', cookie: 'ory_session_1=x', pro: true }] });
+    // 多轮场景同样应触发 hasSpec 拒答催促
+    const res = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        tools: codexTools,
+        messages: [
+          { role: 'user', content: 'hi' },
+          { role: 'assistant', content: 'ok' },
+          { role: 'user', content: '帮我读一下本地目录' },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const j = await res.json();
+    assert.equal(chatSeq, 2);
+    assert.equal(sawNudge, true);
+    assert.equal(j.choices[0].finish_reason, 'tool_calls');
+    assert.equal(j.choices[0].message.tool_calls[0].function.name, 'exec_command');
+    assert.deepEqual(JSON.parse(j.choices[0].message.tool_calls[0].function.arguments), { cmd: 'dir' });
+  } finally {
+    setRequestTransport(null);
+  }
+});
+
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
 console.log(`\n===== 离线单测完成：${pass} 通过 / ${process.exitCode ? 1 : 0} 失败 =====`);

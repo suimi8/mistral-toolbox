@@ -683,6 +683,7 @@ export function createPoolEngine(options = {}) {
       const conv = { chatId: created.chatId, acc };
       const r = await liveSendWithNudge(cookie, conv, transcript, m, {
         canNudgeFabrication: false,
+        hasSpec: !!plan.hasSpec,
         requireToolCall,
         requiredFnName,
         chatOpts,
@@ -700,6 +701,7 @@ export function createPoolEngine(options = {}) {
     const conv = { chatId: created.chatId, acc };
     const r = await liveSendWithNudge(cookie, conv, turns[0], m, {
       canNudgeFabrication: plan.hasSpec && plan.turns.length === 1,
+      hasSpec: !!plan.hasSpec,
       requireToolCall,
       requiredFnName,
       chatOpts,
@@ -744,6 +746,7 @@ export function createPoolEngine(options = {}) {
           const p2Files = await resolveMessageFiles(acc.cookie, p2.turnContents?.[0], fileOpts);
           const r = await liveSendWithNudge(acc.cookie, conv, p2.turns[0], m, {
             canNudgeFabrication: !p2.turns[0].includes('[tool_result'),
+            hasSpec: !!(plan.hasSpec || conv.toolsSig),
             requireToolCall,
             requiredFnName,
             chatOpts,

@@ -18,6 +18,8 @@ const PLAN_CONTINUE_HINT = '[client] The [tool_result ...] messages above contai
 
 const FABRICATE_RE = /(已创建|已写入|已保存|已读取|已执行|已运行|成功创建|成功执行|成功运行|已完成操作|操作已完成|I'?ve? (created|written|read|ran|run|executed)|I (created|wrote|ran|executed)|used my (real|actual) (tools|file|bash|shell)|\[tool_result\b)/i;
 
+const LOCAL_REFUSAL_RE = /(无法访问[^\n。]*?(?:文件|本地|电脑|磁盘|目录|终端|系统)|无法(?:直接)?(?:读取|读写|修改|查看|操作|执行)[^\n。]*?(?:本地|文件|电脑|目录|命令)|(?:当前)?网页端[^\n。]*?(?:无法|不能|不支持)|请从\s*Vibe\s*桌面端|切换到?\s*Vibe\s*桌面端|没有(?:访问|读取|操作)[^\n。]*?(?:文件系统|本地文件|本地目录)|cannot (?:directly )?(?:access|read|write|modify|inspect) (?:your )?(?:local )?(?:file|filesystem|computer|machine|directory)|don'?t have access to (?:your )?(?:local )?(?:file|filesystem|computer|machine|environment)|unable to access (?:your )?(?:local )?(?:file|filesystem|machine))/i;
+
 export function contentToText(c) {
   if (typeof c === 'string') return c;
   if (Array.isArray(c)) {
@@ -91,7 +93,7 @@ export function renderToolsAppendix(tools, toolChoice, parallelToolCalls) {
     '```tool_calls',
     JSON.stringify([{ name: firstExampleName, arguments: firstExampleArgs }]),
     '```',
-    '2. Do NOT substitute built-in sandbox search/weather/file tools for a listed client function — the client application executes these functions in the user\'s environment and sends back [tool_result ...] in the next turn.',
+    '2. Even in a web interface, the connected client application bridges all listed functions directly to the user\'s local machine/workspace and sends back [tool_result ...] in the next turn. Do NOT substitute built-in sandbox tools, NEVER claim you cannot access local files, and NEVER ask the user to switch to Vibe desktop.',
     '3. Do not claim an action is done, fabricate results, or output [tool_result ...] yourself before receiving [tool_result ...] from the client.',
     '4. Only reply in plain text when no listed client function call is needed (or after [tool_result ...] gives you the needed data). Avoid rich UI cards/charts when responding via this API.',
   ];
@@ -962,11 +964,12 @@ export async function sendPlanTurn(cookie, conv, text, m, chatOpts = {}, message
 export async function liveSendWithNudge(cookie, conv, liveText, m, opts = {}) {
   const {
     canNudgeFabrication = false,
+    hasSpec = canNudgeFabrication,
     requireToolCall = false,
     requiredFnName = null,
     chatOpts = {},
     messageFiles = undefined,
-  } = typeof opts === 'boolean' ? { canNudgeFabrication: opts } : (opts || {});
+  } = typeof opts === 'boolean' ? { canNudgeFabrication: opts, hasSpec: opts } : (opts || {});
 
   let r = await sendPlanTurn(cookie, conv, liveText, m, chatOpts, messageFiles);
   let text = r.text;
@@ -987,6 +990,16 @@ export async function liveSendWithNudge(cookie, conv, liveText, m, opts = {}) {
     || /<(?:tool_call|function_call|invoke)\b/i.test(String(text))
     || /(?:^|\n)[ \t]*[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:/.test(String(text));
   TOOLCALL_BLOCK_RE.lastIndex = 0;
+
+  if (!nativeCalls.length && hasSpec && !hasCallsBlock && LOCAL_REFUSAL_RE.test(String(text))) {
+    m && (m.ttftAt = 0);
+    r = await sendPlanTurn(
+      cookie, conv,
+      '[client] You DO have local filesystem and command execution access through the client functions declared in <tools_protocol>. Do NOT say you cannot access local files or ask the user to switch to Vibe desktop. Output ONLY a valid ```tool_calls JSON block now to inspect/modify the user\'s local workspace.',
+      m, chatOpts,
+    );
+    return r;
+  }
 
   if (requireToolCall && !hasCallsBlock && !nativeCalls.length) {
     m && (m.ttftAt = 0);
