@@ -1345,5 +1345,44 @@ await test('tools-bridge 剥离伪造 [tool_result]/孤立反引号、自动催�
   }
 });
 
+// ---------- 18. 裸 JSON 数组与无语言标签代码块兜底解析 ----------
+await test('tools-bridge 解析裸 JSON 数组、含花括号/引号/反斜杠 PowerShell 参数及无标签代码块，且不误伤普通 JSON', async () => {
+  const codexTools = [
+    { type: 'function', function: { name: 'exec_command', description: 'run', parameters: { type: 'object', properties: { cmd: { type: 'string' } } } } },
+  ];
+
+  // 1) 多条裸 JSON（含 PowerShell 花括号 {}、中括号 []、转义引号 \"、反斜杠 \\）
+  const bareMulti = JSON.stringify([
+    { name: 'exec_command', arguments: { cmd: 'Get-ChildItem | ForEach-Object { $_.Name }; Write-Host "[ok]"', workdir: 'D:\\Work\\App' } },
+    { name: 'exec_command', arguments: { cmd: 'Write-Output "done {1} [2]"' } },
+  ]);
+  const outBare = resolveToolOutput({ text: bareMulti, nativeCalls: [] }, { tools: codexTools, messages: [] });
+  assert.equal(outBare.calls.length, 2);
+  assert.equal(outBare.content, '');
+  assert.equal(outBare.calls[0].function.name, 'exec_command');
+  assert.equal(JSON.parse(outBare.calls[0].function.arguments).workdir, 'D:\\Work\\App');
+  assert.equal(JSON.parse(outBare.calls[1].function.arguments).cmd, 'Write-Output "done {1} [2]"');
+
+  // 2) 前置说明文本 + 裸 JSON 数组
+  const proseBare = '我来执行：\n[{"name":"exec_command","arguments":{"cmd":"echo \\"[ok]\\""}}]';
+  const outProse = resolveToolOutput({ text: proseBare, nativeCalls: [] }, { tools: codexTools, messages: [] });
+  assert.equal(outProse.calls.length, 1);
+  assert.equal(outProse.calls[0].function.name, 'exec_command');
+  assert.equal(JSON.parse(outProse.calls[0].function.arguments).cmd, 'echo "[ok]"');
+  assert.equal(outProse.content, '我来执行：');
+
+  // 3) 无语言标签代码块 ```
+  const untaggedFence = '```\n[{"name":"exec_command","arguments":{"cmd":"ls"}}]\n```';
+  const outFence = resolveToolOutput({ text: untaggedFence, nativeCalls: [] }, { tools: codexTools, messages: [] });
+  assert.equal(outFence.calls.length, 1);
+  assert.deepEqual(JSON.parse(outFence.calls[0].function.arguments), { cmd: 'ls' });
+
+  // 4) 普通数据 JSON（缺少 arguments/parameters/function）不误识别为工具调用
+  const nonToolJson = '参考数据：\n[{"name":"exec_command","title":"doc"}]';
+  const outNonTool = resolveToolOutput({ text: nonToolJson, nativeCalls: [] }, { tools: codexTools, messages: [] });
+  assert.equal(outNonTool.calls.length, 0);
+  assert.ok(outNonTool.content.includes('"title":"doc"'));
+});
+
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
 console.log(`\n===== 离线单测完成：${pass} 通过 / ${process.exitCode ? 1 : 0} 失败 =====`);

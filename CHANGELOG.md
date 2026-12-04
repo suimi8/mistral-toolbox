@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.2] - 2026-12-05
+
+### 修复
+
+- **Codex 裸 JSON / 无语言标签工具调用解析**：
+  - 修复模型偶发省略 ```` ```tool_calls ```` / ```` ```json ```` 围栏、直接输出裸 JSON 数组 `[{"name":"exec_command","arguments":{...}}]` 或无语言标签代码块 ```` ``` ```` 时未被识别而直接回显给 Codex 的问题。
+  - 新增字符串感知括号匹配扫描器 `findBalancedJsonEnd`，可在含 PowerShell 花括号 `{}`、中括号 `[]`、转义引号 `\"` 与 Windows 路径反斜杠 `\\` 的多条裸 JSON 调用中精确定界；并要求声明工具兜底必须显式包含 `arguments`/`parameters`/`function` 字段，避免误伤普通 JSON 数据。
+  - 防止裸 JSON 工具调用中携带中文文本时触发 `FABRICATE_RE` 误催促。
+
 ## [1.2.1] - 2026-12-05
 
 ### 修复

@@ -10,7 +10,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sendChat, foldStream, extractVisibleText } from './mistral-api.mjs';
 
 export const TOOLCALL_BLOCK_RE = /```(?:tool_calls|tool_call)[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?```/g;
-const JSON_BLOCK_RE = /```json[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?```/g;
+const ANY_FENCE_BLOCK_RE = /```(?:json)?[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?```/g;
+const BARE_TOOLCALL_START_RE = /[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:/g;
 
 const PLAN_CONTINUE_HINT = '[client] The [tool_result ...] messages above contain the real execution outputs from the client application. Base your response on these actual results. Do not repeat already-executed tool calls; only emit a new ```tool_calls block if additional data is still needed, otherwise reply directly in plain text.';
 
@@ -223,18 +224,55 @@ export function stripProtocolArtifacts(text) {
   return s.trim();
 }
 
+function findBalancedJsonEnd(raw, startIdx) {
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = startIdx; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '[' || ch === '{') depth++;
+    else if (ch === ']' || ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+      if (depth < 0) return -1;
+    }
+  }
+  return -1;
+}
+
 function parseBlockItems(rawJson, declaredNames = null, requireDeclared = false) {
   let arr;
   try { arr = parseLooseJson(rawJson); } catch { return []; }
   if (!Array.isArray(arr)) arr = [arr];
   const cur = [];
   for (const it of arr) {
-    if (!it || typeof it !== 'object') continue;
+    if (!it || typeof it !== 'object') {
+      if (requireDeclared) return [];
+      continue;
+    }
     const f = it.function || it;
-    if (!f?.name || typeof f.name !== 'string') continue;
+    if (!f?.name || typeof f.name !== 'string') {
+      if (requireDeclared) return [];
+      continue;
+    }
     const name = f.name.trim();
-    if (!name) continue;
-    if (requireDeclared && declaredNames?.size && !declaredNames.has(name)) return [];
+    if (!name) {
+      if (requireDeclared) return [];
+      continue;
+    }
+    if (requireDeclared) {
+      if (declaredNames?.size && !declaredNames.has(name)) return [];
+      if (!('arguments' in f) && !('parameters' in f) && !('arguments' in it) && !('parameters' in it) && !it.function) {
+        return [];
+      }
+    }
     const args = f.arguments ?? it.arguments ?? it.parameters ?? {};
     cur.push({
       id: `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
@@ -262,12 +300,28 @@ export function extractToolCalls(text, declaredNames = null) {
   if (!calls.length && declaredNames && declaredNames.size > 0) {
     content = '';
     last = 0;
-    JSON_BLOCK_RE.lastIndex = 0;
-    while ((m = JSON_BLOCK_RE.exec(raw))) {
+    ANY_FENCE_BLOCK_RE.lastIndex = 0;
+    while ((m = ANY_FENCE_BLOCK_RE.exec(raw))) {
       const cur = parseBlockItems(m[1], declaredNames, true);
       if (!cur.length) continue;
       content += raw.slice(last, m.index);
       last = m.index + m[0].length;
+      calls.push(...cur);
+    }
+  }
+  if (!calls.length && declaredNames && declaredNames.size > 0) {
+    content = '';
+    last = 0;
+    BARE_TOOLCALL_START_RE.lastIndex = 0;
+    while ((m = BARE_TOOLCALL_START_RE.exec(raw))) {
+      if (m.index < last) continue;
+      const endIdx = findBalancedJsonEnd(raw, m.index);
+      if (endIdx < 0) continue;
+      const cur = parseBlockItems(raw.slice(m.index, endIdx + 1), declaredNames, true);
+      if (!cur.length) continue;
+      content += raw.slice(last, m.index);
+      last = endIdx + 1;
+      BARE_TOOLCALL_START_RE.lastIndex = last;
       calls.push(...cur);
     }
   }
@@ -591,7 +645,7 @@ export async function liveSendWithNudge(cookie, conv, liveText, m, opts = {}) {
   }
 
   TOOLCALL_BLOCK_RE.lastIndex = 0;
-  const hasCallsBlock = TOOLCALL_BLOCK_RE.test(String(text));
+  const hasCallsBlock = TOOLCALL_BLOCK_RE.test(String(text)) || /(?:^|\n)[ \t]*[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:/.test(String(text));
   TOOLCALL_BLOCK_RE.lastIndex = 0;
 
   if (requireToolCall && !hasCallsBlock && !nativeCalls.length) {
