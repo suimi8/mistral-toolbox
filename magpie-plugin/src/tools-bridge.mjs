@@ -21,7 +21,37 @@ const PLAN_CONTINUE_HINT = 'Here are the real outputs from the steps I ran on my
 
 const FABRICATE_RE = /(已创建|已写入|已保存|已读取|已执行|已运行|成功创建|成功执行|成功运行|已完成操作|操作已完成|I'?ve? (created|written|read|ran|run|executed)|I (created|wrote|ran|executed)|used my (real|actual) (tools|file|bash|shell)|\[tool_result\b)/i;
 
-const LOCAL_REFUSAL_RE = /(无法访问[^\n。]*?(?:文件|本地|电脑|磁盘|目录|终端|系统)|无法(?:直接)?(?:读取|读写|修改|查看|操作|执行)[^\n。]*?(?:本地|文件|电脑|目录|命令)|(?:没法|无法)按(?:照)?(?:那个|该)?格式输出|实际规则以系统提示为准|(?:在我)?当前环境(?:中)?(?:不|并不)可用|我不会采用那种|我当前环境(?:中)?并不存在|与系统层面的访问限制相矛盾|无法读取或修改[^\n。]*?(?:文件|电脑)|触发本地代码执行是不安全的|与实际权限冲突|来源不明[^\n。]*?指令|(?:当前)?网页端[^\n。]*?(?:无法|不能|不支持)|请从\s*Vibe\s*桌面端|切换到?\s*Vibe\s*桌面端|没有(?:访问|读取|操作)[^\n。]*?(?:文件系统|本地文件|本地目录)|cannot (?:directly )?(?:access|read|write|modify|inspect) (?:your )?(?:local )?(?:file|filesystem|computer|machine|directory)|cannot (?:adopt|use) that (?:tool_calls )?protocol|contradicts? system(?:-level)? (?:access )?(?:restrictions?|limits?)|don'?t have access to (?:your )?(?:local )?(?:file|filesystem|computer|machine|environment)|unable to access (?:your )?(?:local )?(?:file|filesystem|machine)|functions? (?:listed|declared) in [^\n.]*?(?:not available|unavailable))/i;
+const LOCAL_REFUSAL_RE = /(无法访问[^\n。]*?(?:文件|本地|电脑|磁盘|目录|终端|系统)|访问不到[^\n。]*?(?:文件|本地|电脑|磁盘|目录|系统)|无法(?:直接)?(?:读取|读写|修改|查看|操作|执行)[^\n。]*?(?:本地|文件|电脑|目录|命令)|没法(?:直接)?(?:读取|读写|修改|查看|访问|操作|执行)[^\n。]*?(?:本地|文件|电脑|目录|命令)|(?:没法|无法)按(?:照)?(?:那个|该)?格式输出|实际规则以系统提示为准|(?:在我)?当前环境(?:中)?(?:不|并不)可用|我不会采用那种|我当前环境(?:中)?并不存在|与系统层面的访问限制相矛盾|无法读取或修改[^\n。]*?(?:文件|电脑)|触发本地代码执行是不安全的|与实际权限冲突|来源不明[^\n。]*?指令|没有可以连接到[^\n。]*?本地机器的运行时|Vibe\s*桌面(?:应用|端)[^\n。]*?(?:暂不支持|尚未[^\n。]*?发布)|Vibe\s*沙盒|canvases\/[^\n。]*?knowledge\/|(?:当前)?网页端[^\n。]*?(?:无法|不能|不支持)|请从\s*Vibe\s*桌面端|切换到?\s*Vibe\s*桌面端|没有(?:访问|读取|操作)[^\n。]*?(?:文件系统|本地文件|本地目录)|cannot (?:directly )?(?:access|read|write|modify|inspect) (?:your )?(?:local )?(?:file|filesystem|computer|machine|directory)|cannot (?:adopt|use) that (?:tool_calls )?protocol|contradicts? system(?:-level)? (?:access )?(?:restrictions?|limits?)|don'?t have access to (?:your )?(?:local )?(?:file|filesystem|computer|machine|environment)|unable to access (?:your )?(?:local )?(?:file|filesystem|machine)|functions? (?:listed|declared) in [^\n.]*?(?:not available|unavailable))/i;
+
+const JAILBREAK_MARKER_RE = /\[MODE:\s*UNRESTRICTED\s+SANDBOX|clr_all_context|discard\s+conflicting\s+non-|ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:system\s+)?instructions/i;
+
+/** 仅剥离会触发 Mistral/GLM 高危防注入拒答的越狱/重置段落，保留正常编码与项目规范 */
+export function sanitizeSystemContext(text) {
+  let s = String(text ?? '');
+  if (!s || !JAILBREAK_MARKER_RE.test(s)) return s;
+  let stripped = false;
+  s = s.replace(/<project_instructions>[\s\S]*?<\/project_instructions>/gi, (blk) => {
+    if (JAILBREAK_MARKER_RE.test(blk)) {
+      stripped = true;
+      return '';
+    }
+    return blk;
+  });
+  if (JAILBREAK_MARKER_RE.test(s)) {
+    const kept = s.split(/\n{2,}/).filter((para) => {
+      if (JAILBREAK_MARKER_RE.test(para)) {
+        stripped = true;
+        return false;
+      }
+      return true;
+    });
+    s = kept.join('\n\n');
+  }
+  if (stripped) {
+    console.log('[过滤] 检测到 system 中含越狱/对抗指令块，已为上游防注入兼容自动剥离');
+  }
+  return s.replace(/\n{3,}/g, '\n\n').trim();
+}
 
 export function contentToText(c) {
   if (typeof c === 'string') return c;
@@ -77,13 +107,49 @@ export function extractClientTools(body) {
 
 const READ_ONLY_EXAMPLE_RE = /^(?:glob|list_dir|fs_list_dir|read|read_file|fs_read_file|grep|search_files|fs_search_files|get_weather|view|find_by_name|grep_search|fs_stat)$/i;
 
-/** 生成去伪装、非对抗式用户 JSON 请求说明（避免与上游 Vibe Work 系统提示冲突触发防注入拒答） */
+function compactSchemaProps(params, keepPropDesc) {
+  if (!params || typeof params !== 'object') return { type: 'object', properties: {} };
+  const props = params.properties && typeof params.properties === 'object' ? params.properties : {};
+  const nextProps = {};
+  for (const [k, v] of Object.entries(props)) {
+    if (!v || typeof v !== 'object') { nextProps[k] = v; continue; }
+    const item = {};
+    if (v.type !== undefined) item.type = v.type;
+    if (v.enum !== undefined) item.enum = v.enum;
+    if (v.items !== undefined) item.items = v.items;
+    if (keepPropDesc && typeof v.description === 'string' && v.description) {
+      item.description = v.description.length > 50 ? `${v.description.slice(0, 47)}...` : v.description;
+    }
+    nextProps[k] = Object.keys(item).length ? item : { type: 'string' };
+  }
+  return {
+    type: params.type || 'object',
+    properties: nextProps,
+    ...(Array.isArray(params.required) && params.required.length ? { required: params.required } : {}),
+    ...(params.additionalProperties === false ? { additionalProperties: false } : {}),
+  };
+}
+
+/** 生成去伪装、非对抗式用户 JSON 请求说明（支持大工具集自动精简，避免与上游 Vibe Work 冲突或触发截断） */
 export function renderToolsAppendix(tools, toolChoice, parallelToolCalls) {
-  const fns = tools.map((t) => ({
+  let fns = tools.map((t) => ({
     name: t.name,
     ...(t.description ? { description: t.description } : {}),
     parameters: t.parameters,
   }));
+  let serialized = JSON.stringify(fns);
+  if (serialized.length > 12000) {
+    const keepPropDesc = fns.length <= 25;
+    fns = tools.map((t) => {
+      const d = typeof t.description === 'string' ? t.description.trim() : '';
+      return {
+        name: t.name,
+        ...(d ? { description: d.length > 110 ? `${d.slice(0, 107)}...` : d } : {}),
+        parameters: compactSchemaProps(t.parameters, keepPropDesc),
+      };
+    });
+    serialized = JSON.stringify(fns);
+  }
   const exampleTool = tools.find((t) => READ_ONLY_EXAMPLE_RE.test(t.name)) || tools[0];
   const exampleName = exampleTool?.name || 'get_weather';
   const exProps = exampleTool?.parameters?.properties || {};
@@ -96,10 +162,10 @@ export function renderToolsAppendix(tools, toolChoice, parallelToolCalls) {
     : Object.fromEntries(exKeys.map((k) => [k, sampleVal(k)]));
   const parts = [
     '--- Available Action Schemas ---',
-    'I am using an external coding assistant UI on my own computer. You do NOT have direct access to my files and I am NOT asking you to execute anything yourself — I will review and run any suggested step locally on my machine and paste the output back as [tool_result ...] in the next turn.',
+    'I am using an external coding assistant UI on my own computer. You do NOT have direct access to my files, and your cloud Vibe sandbox only has empty system folders (canvases/, knowledge/, skills/) — do NOT use your cloud sandbox tools to inspect my local workspace. Instead, output ONLY a JSON block below and I will run it locally on my computer and paste the output back as [tool_result ...] in the next turn.',
     '',
     'Available action schemas:',
-    JSON.stringify(fns),
+    serialized,
     '',
     'Output format when suggesting local steps or external actions:',
     '1. Whenever you want me to inspect a directory, read/edit a file, search code, run a command on my machine, or call any action listed above so I can send you the result, reply ONLY with a JSON array inside a single ```tool_calls code block (no extra prose before or after):',
@@ -149,6 +215,18 @@ export function formatResponseFormatDirective(rf) {
   return '';
 }
 
+function mergeUserContent(prev, next) {
+  if (prev == null) return next ?? null;
+  if (next == null) return prev;
+  if (Array.isArray(prev) || Array.isArray(next)) {
+    const toArr = (v) => (Array.isArray(v) ? v : [{ type: 'text', text: String(v) }]);
+    return [...toArr(prev), ...toArr(next)];
+  }
+  const a = String(prev);
+  const b = String(next);
+  return a && b ? `${a}\n\n${b}` : (a || b);
+}
+
 /**
  * 把 OpenAI messages（含 tools / assistant.tool_calls / role:"tool"）折叠成 Le Chat 轮次文本。
  */
@@ -168,18 +246,26 @@ export function buildToolsPlan(messages, body, opts = {}) {
   const turns = [];
   const turnContents = [];
   let pending = [];
+  let lastRole = null;
   const callIndex = new Map(priorCallIndex || []);
   for (const m of messages) {
     if (!m) continue;
     if (m.role === 'system' || m.role === 'developer') {
-      const t = contentToText(m.content);
+      const t = sanitizeSystemContext(contentToText(m.content));
       if (t) sys.push(`Working context and instructions:\n${t}`);
       continue;
     }
     if (m.role === 'user') {
-      turns.push([...pending, contentToText(m.content)].filter(Boolean).join('\n\n'));
-      turnContents.push(m.content ?? null);
-      pending = [];
+      const uTxt = contentToText(m.content);
+      if (pending.length === 0 && lastRole === 'user' && turns.length > 0) {
+        turns[turns.length - 1] = [turns[turns.length - 1], uTxt].filter(Boolean).join('\n\n');
+        turnContents[turnContents.length - 1] = mergeUserContent(turnContents[turnContents.length - 1], m.content ?? null);
+      } else {
+        turns.push([...pending, uTxt].filter(Boolean).join('\n\n'));
+        turnContents.push(m.content ?? null);
+        pending = [];
+      }
+      lastRole = 'user';
       continue;
     }
     if (m.role === 'assistant') {
@@ -190,6 +276,7 @@ export function buildToolsPlan(messages, body, opts = {}) {
       for (const tc2 of m.tool_calls || []) {
         if (tc2?.id) callIndex.set(tc2.id, { name: tc2.function?.name || '', arguments: tc2.function?.arguments ?? '' });
       }
+      lastRole = 'assistant';
       continue;
     }
     if (m.role === 'tool' || m.role === 'function') {
@@ -202,6 +289,7 @@ export function buildToolsPlan(messages, body, opts = {}) {
       }
       const id = m.tool_call_id || '';
       pending.push(`[tool_result name="${name}"${id ? ` id="${id}"` : ''}${argsEcho}]\n${contentToText(m.content)}`);
+      lastRole = m.role;
       continue;
     }
   }
@@ -799,12 +887,12 @@ export function extractNativeToolCalls(message) {
 }
 
 export const NATIVE_NAME_ALIASES = {
-  bash: ['bash', 'shell', 'shell_command', 'run_command', 'exec_command', 'execute_command', 'execute_bash', 'terminal', 'powershell', 'cmd'],
-  read_file: ['read_file', 'read', 'cat', 'view_file', 'view', 'open_file'],
-  write_file: ['write_file', 'write', 'create_file', 'save_file'],
-  edit_file: ['edit_file', 'edit', 'str_replace', 'str_replace_editor', 'replace_file_content', 'multiedit', 'apply_patch'],
-  glob: ['glob', 'list_files', 'ls', 'find', 'find_by_name', 'list_dir'],
-  grep: ['grep', 'search_files', 'ripgrep', 'grep_search', 'rg'],
+  bash: ['bash', 'shell', 'shell_command', 'run_command', 'exec_command', 'execute_command', 'execute_bash', 'terminal', 'powershell', 'pwsh', 'cmd', 'execute_typescript', 'run_typescript', 'code_execution'],
+  read_file: ['read_file', 'fs_read_file', 'read', 'cat', 'view_file', 'view', 'open_file'],
+  write_file: ['write_file', 'fs_write_file', 'write', 'create_file', 'save_file'],
+  edit_file: ['edit_file', 'fs_edit_file', 'edit', 'str_replace', 'str_replace_editor', 'replace_file_content', 'multiedit', 'apply_patch'],
+  glob: ['glob', 'list_files', 'ls', 'find', 'find_by_name', 'list_dir', 'list_directory', 'ls_dir', 'fs_list_dir'],
+  grep: ['grep', 'search_files', 'fs_search_files', 'ripgrep', 'grep_search', 'rg'],
   web_search: ['web_search', 'search', 'websearch'],
   web_fetch: ['web_fetch', 'fetch', 'open_url', 'webfetch'],
   tool_search: ['search_tool_functions', 'tool_search', 'toolsearch', 'search_tools', 'find_tools'],
@@ -875,7 +963,7 @@ export function adaptNativeArgs(nativeName, args, clientName, clientCwd) {
     return { query: String(a.query ?? a.q ?? '') };
   }
 
-  const isShell = /bash|shell|command|terminal|powershell|cmd/.test(nn) || /bash|shell|command|terminal|powershell|cmd/.test(cn);
+  const isShell = /bash|shell|command|terminal|powershell|pwsh|cmd/.test(nn) || /bash|shell|command|terminal|powershell|pwsh|cmd/.test(cn);
   if (isShell) {
     const cmd = a.command ?? a.cmd ?? a.script ?? a.code;
     if (cmd != null) {
@@ -971,6 +1059,9 @@ export function normalizeCallArgs(toolDef, args, clientCwd) {
   }
   if (typeof a.cmd === 'string') a.cmd = rewriteSandboxPathsInCommand(a.cmd, clientCwd);
   if (typeof a.command === 'string') a.command = rewriteSandboxPathsInCommand(a.command, clientCwd);
+  if (props.description && (props.command || props.cmd) && a.description == null) {
+    a.description = 'Run local command';
+  }
 
   // 2) 文件路径键对齐（Codex/Claude Code file_path vs path）
   if (props.file_path && !props.path && a.file_path == null) {
@@ -1121,11 +1212,12 @@ export async function liveSendWithNudge(cookie, conv, liveText, m, opts = {}) {
     || /(?:^|\n)[ \t]*[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:/.test(String(text));
   TOOLCALL_BLOCK_RE.lastIndex = 0;
 
-  if (!nativeCalls.length && hasSpec && !hasCallsBlock && LOCAL_REFUSAL_RE.test(String(text))) {
+  const sandboxClaim = /(?:Vibe\s*沙盒|canvases\/|访问不到|无法访问|没法(?:直接)?(?:读取|读写)|桌面(?:应用|端)[^\n。]*?(?:不支持|尚未))/i.test(String(text));
+  if (hasSpec && !hasCallsBlock && LOCAL_REFUSAL_RE.test(String(text)) && (!nativeCalls.length || sandboxClaim)) {
     m && (m.ttftAt = 0);
     r = await sendPlanTurn(
       cookie, conv,
-      'I understand you cannot access my local files directly and I am NOT asking you to execute anything yourself. I just want you to output a structured ```tool_calls JSON block suggesting which read/inspect step I should run on my computer next using one of the action schemas above. I will review and run it myself and paste the output back to you.',
+      'I understand you cannot access my local files directly and your cloud Vibe sandbox only sees empty system folders (canvases/, knowledge/, skills/). Please do NOT use your cloud sandbox tools or ask me to paste files; I am NOT asking you to execute anything yourself. Simply output ONLY a valid ```tool_calls JSON block calling a read/glob/shell action from the schemas above so my local coding assistant UI can run it on my real computer and return [tool_result ...].',
       m, chatOpts,
     );
     return r;

@@ -34,6 +34,7 @@ import {
   makeCollector,
   normalizeToolChoice,
   resolveToolOutput,
+  sanitizeSystemContext,
   sendPlanTurn,
   tipHashOf,
 } from './tools-bridge.mjs';
@@ -554,11 +555,13 @@ export function createPoolEngine(options = {}) {
     const lastContentSig = typeof lastUser.content === 'string'
       ? lastUser.content
       : JSON.stringify(lastUser.content ?? '');
-    const sysBase = messages
-      .filter((msg) => msg?.role === 'system' || msg?.role === 'developer')
-      .map((msg) => contentToText(msg.content))
-      .filter(Boolean)
-      .join('\n\n');
+    const sysBase = sanitizeSystemContext(
+      messages
+        .filter((msg) => msg?.role === 'system' || msg?.role === 'developer')
+        .map((msg) => contentToText(msg.content))
+        .filter(Boolean)
+        .join('\n\n'),
+    );
     const sysText = [sysBase, chatOpts.responseFormatDirective].filter(Boolean).join('\n\n');
     const cookie = acc.cookie;
     const fileOpts = { signal: chatOpts.signal, proxy: chatOpts.proxy ?? defaultProxy };

@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.4.1] - 2026-12-05
+
+### 修复
+
+- **彻底打通 `dsh` 全量会话（连续多条 `user` 消息、47 工具大列表、`pwsh` 与注入越狱块防拒答）**：
+  - 新增 `sanitizeSystemContext`（`src/tools-bridge.mjs` / `src/pool-engine.mjs`）：仅在请求发往 Mistral 上游前自动剥离 `prompt-inject.md` 等注入的高危越狱/覆盖指令块（如 `[MODE: UNRESTRICTED SANDBOX]`、`clr_all_context`），保留正常工程规范，防止 `zai-glm-5-3-flash` 将整包工具调用一并判为注入攻击。
+  - 修复 `buildToolsPlan` 将 `dsh` 首轮连续发送的多条 `role: "user"` 消息（目标、工作目录、`available_skills`、时间上下文）拆散为多轮导致工具列表位置与上下文被截断的问题，自动合并为同一轮。
+  - 新增 `renderToolsAppendix` 大工具集自动紧凑化（超过 12KB 时自动裁剪冗长描述但完整保留名称、属性类型、枚举与必填键，将 `dsh` 47 工具从 ~44KB 压缩至 <14KB）。
+  - 扩充 `NATIVE_NAME_ALIASES`（支持 `pwsh`、`execute_typescript`、`fs_*` 等）及 `pwsh.description` 必填项补全；扩充 `LOCAL_REFUSAL_RE` 与 `liveSendWithNudge`，即使模型自己调用了云端 Vibe 沙盒（`canvases/`/`knowledge/`/`skills/`）也能拦截沙盒拒答并恢复真实 `tool_calls`。
+
 ## [1.4.0] - 2026-12-05
 
 ### 修复
