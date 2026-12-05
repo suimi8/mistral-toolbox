@@ -650,7 +650,16 @@ function findBalancedJsonEnd(raw, startIdx) {
   return -1;
 }
 
-function parseBlockItems(rawJson, declaredNames = null, requireDeclared = false) {
+const FLAT_META_KEYS = new Set(['name', 'id', 'type', 'function', 'call_id', 'tool_call_id']);
+const KNOWN_FLAT_ARG_KEYS = new Set([
+  'file_path', 'path', 'content', 'command', 'cmd', 'pattern',
+  'old_string', 'new_string', 'old_text', 'new_text', 'query', 'url',
+  'code', 'script', 'workdir', 'cwd', 'glob', 'regex', 'startLine',
+  'endLine', 'recursive', 'append', 'replace_all', 'prompt', 'message',
+  'expression', 'city', 'target', 'dir',
+]);
+
+function parseBlockItems(rawJson, declaredNames = null, requireDeclared = false, toolByName = null) {
   const s = String(rawJson ?? '').trim();
   if (!s) return [];
   let arr = null;
@@ -690,13 +699,31 @@ function parseBlockItems(rawJson, declaredNames = null, requireDeclared = false)
       if (requireDeclared) return [];
       continue;
     }
-    if (requireDeclared) {
-      if (declaredNames?.size && !declaredNames.has(name)) return [];
-      if (!('arguments' in f) && !('parameters' in f) && !('arguments' in it) && !('parameters' in it) && !it.function) {
-        return [];
+    const hasNestedArgs = ('arguments' in f) || ('parameters' in f) || ('input' in f)
+      || ('arguments' in it) || ('parameters' in it) || ('input' in it);
+    if (requireDeclared && declaredNames?.size && !declaredNames.has(name)) {
+      return [];
+    }
+    let args;
+    if (hasNestedArgs) {
+      args = f.arguments ?? it.arguments ?? f.parameters ?? it.parameters ?? f.input ?? it.input ?? {};
+    } else {
+      const flat = {};
+      for (const [k, v] of Object.entries(f)) {
+        if (!FLAT_META_KEYS.has(k)) flat[k] = v;
+      }
+      args = flat;
+      if (requireDeclared && !it.function) {
+        const flatKeys = Object.keys(flat);
+        if (!flatKeys.length) return [];
+        const props = toolByName?.get(name)?.parameters?.properties;
+        const propKeys = props && typeof props === 'object' ? Object.keys(props) : [];
+        const validFlat = propKeys.length
+          ? flatKeys.some((k) => Object.prototype.hasOwnProperty.call(props, k) || KNOWN_FLAT_ARG_KEYS.has(k))
+          : flatKeys.some((k) => KNOWN_FLAT_ARG_KEYS.has(k));
+        if (!validFlat) return [];
       }
     }
-    const args = f.arguments ?? it.arguments ?? it.parameters ?? {};
     cur.push({
       id: `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
       type: 'function',
@@ -785,13 +812,13 @@ function findFencedBlocks(raw, mode = 'tool_calls') {
   return out;
 }
 
-export function extractToolCalls(text, declaredNames = null) {
+export function extractToolCalls(text, declaredNames = null, toolByName = null) {
   const raw = String(text || '');
   const calls = [];
   let content = '';
   let last = 0;
   for (const blk of findFencedBlocks(raw, 'tool_calls')) {
-    const cur = parseBlockItems(blk.body, declaredNames, false);
+    const cur = parseBlockItems(blk.body, declaredNames, false, toolByName);
     if (!cur.length) continue;
     content += raw.slice(last, blk.start);
     last = blk.end;
@@ -803,7 +830,7 @@ export function extractToolCalls(text, declaredNames = null) {
     let m;
     XML_TOOLCALL_RE.lastIndex = 0;
     while ((m = XML_TOOLCALL_RE.exec(raw))) {
-      const cur = parseBlockItems(m[1], declaredNames, false);
+      const cur = parseBlockItems(m[1], declaredNames, false, toolByName);
       if (!cur.length) continue;
       content += raw.slice(last, m.index);
       last = m.index + m[0].length;
@@ -814,7 +841,7 @@ export function extractToolCalls(text, declaredNames = null) {
     content = '';
     last = 0;
     for (const blk of findFencedBlocks(raw, 'any')) {
-      const cur = parseBlockItems(blk.body, declaredNames, true);
+      const cur = parseBlockItems(blk.body, declaredNames, true, toolByName);
       if (!cur.length) continue;
       content += raw.slice(last, blk.start);
       last = blk.end;
@@ -835,7 +862,7 @@ export function extractToolCalls(text, declaredNames = null) {
       }
       if (endIdx < 0) continue;
       const slice = raw.slice(m.index, endIdx + 1);
-      const cur = parseBlockItems(slice, declaredNames, true);
+      const cur = parseBlockItems(slice, declaredNames, true, toolByName);
       if (!cur.length) continue;
       content += raw.slice(last, m.index);
       last = endIdx + 1;
@@ -1326,7 +1353,7 @@ export function resolveToolOutput(r, body) {
   const declaredNames = new Set(clientTools.map((t) => t.name).filter(Boolean));
   const toolByName = new Map(clientTools.map((t) => [t.name, t]));
   const clientCwd = detectClientCwd(body?.messages);
-  const parsed = extractToolCalls(r.text || '', declaredNames);
+  const parsed = extractToolCalls(r.text || '', declaredNames, toolByName);
   const tcMode = normalizeToolChoice(body?.tool_choice).mode;
   if (parsed.calls.length) {
     const validated = [];

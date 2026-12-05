@@ -2178,5 +2178,45 @@ await test('write/edit 工具参数内含 ```powershell 代码块与 $ 变量时
   assert.equal(resC.content, '');
 });
 
+// ---------- 27. 支持扁平顶层参数与 Anthropic input 字段格式的工具调用 ----------
+await test('支持无 arguments 外壳的扁平顶层参数及 Anthropic input 字段提取与防误伤校验', async () => {
+  const flatCall = [{
+    name: 'write',
+    file_path: 'E:\\Cage\\kill-switch\\enable-killswitch.ps1',
+    content: '#Requires -RunAsAdministrator\n$ErrorActionPreference = \'Stop\'\nWrite-Host "OK"\n',
+  }];
+  const flatJson = JSON.stringify(flatCall);
+  const declared = new Set(['write']);
+
+  // 1) 无语言标签普通代码块（完全复现 dsh 中 DeepSeek V4.1 输出）
+  const rUntagged = extractToolCalls(`\`\`\`\n${flatJson}\n\`\`\``, declared);
+  assert.equal(rUntagged.calls.length, 1);
+  assert.equal(rUntagged.calls[0].function.name, 'write');
+  assert.equal(rUntagged.content, '');
+  const uArgs = JSON.parse(rUntagged.calls[0].function.arguments);
+  assert.equal(uArgs.file_path, 'E:\\Cage\\kill-switch\\enable-killswitch.ps1');
+  assert.ok(uArgs.content.includes('#Requires -RunAsAdministrator'));
+
+  // 2) ```tool_calls 围栏与裸 JSON
+  const rTagged = extractToolCalls(`\`\`\`tool_calls\n${flatJson}\n\`\`\``, declared);
+  assert.equal(rTagged.calls.length, 1);
+  assert.equal(JSON.parse(rTagged.calls[0].function.arguments).file_path, 'E:\\Cage\\kill-switch\\enable-killswitch.ps1');
+
+  const rBare = extractToolCalls(flatJson, declared);
+  assert.equal(rBare.calls.length, 1);
+  assert.equal(JSON.parse(rBare.calls[0].function.arguments).file_path, 'E:\\Cage\\kill-switch\\enable-killswitch.ps1');
+
+  // 3) Anthropic input 字段
+  const rInput = extractToolCalls('```json\n[{"name":"write","input":{"file_path":"a.ps1","content":"ok"}}]\n```', declared);
+  assert.equal(rInput.calls.length, 1);
+  assert.deepEqual(JSON.parse(rInput.calls[0].function.arguments), { file_path: 'a.ps1', content: 'ok' });
+
+  // 4) 防误伤：未声明工具名或空扁平对象 [{"name":"write"}] 在普通围栏中不误判
+  const rUndecl = extractToolCalls('```json\n[{"name":"foo","file_path":"x"}]\n```', declared);
+  assert.equal(rUndecl.calls.length, 0);
+  const rEmptyFlat = extractToolCalls('```\n[{"name":"write"}]\n```', declared);
+  assert.equal(rEmptyFlat.calls.length, 0);
+});
+
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
 console.log(`\n===== 离线单测完成：${pass} 通过 / ${process.exitCode ? 1 : 0} 失败 =====`);

@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { executeLocalFsTool, LOCAL_FS_TOOL_DEFS } from './local-fs-tools.mjs';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
-export const MCP_SERVER_INFO = { name: 'mistral-pool-local-fs', version: '1.4.2' };
+export const MCP_SERVER_INFO = { name: 'mistral-pool-local-fs', version: '1.4.3' };
 
 const TOOLS_BY_NAME = new Map(LOCAL_FS_TOOL_DEFS.map((t) => [t.name, t]));
 

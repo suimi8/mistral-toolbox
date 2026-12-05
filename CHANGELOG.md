@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.4.3] - 2026-12-05
+
+### 修复
+
+- **支持扁平顶层工具参数（无 `arguments` 外壳）及 Anthropic `input` 字段格式**：
+  - 修复 DeepSeek V4.1 Flash 在无标签代码块/裸 JSON 中直接把工具参数铺在顶层（如 `[{"name":"write","file_path":"E:\\...","content":"..."}]`）时，旧 `parseBlockItems` 仅认 `arguments` / `parameters` 而拒收并整段泄漏进 `dsh` 界面的问题。
+  - 在 `src/tools-bridge.mjs` 的 `parseBlockItems` 中同时支持 `arguments` / `parameters` / `input` 嵌套键与扁平顶层参数；在非专用围栏兜底提取时基于目标工具 Schema 属性与常见动作参数键做白名单校验，确保不会把普通数据 JSON（如 `[{"name":"exec_command","title":"doc"}]`）误判为工具调用。
+
 ## [1.4.2] - 2026-12-05
 
 ### 修复
