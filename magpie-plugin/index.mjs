@@ -19,6 +19,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadAccountsFile, loadCardPool } from './src/account-store.mjs';
+import { createMagpieFsTools } from './src/local-fs-tools.mjs';
 import { setChatProxy, setClientProfile } from './src/mistral-api.mjs';
 import { cookieOf, createPoolEngine, DEFAULT_MODEL_IDS, DEFAULT_MODELS_META, normalizeCookieInput } from './src/pool-engine.mjs';
 import { batchRegister } from './src/registrar.mjs';
@@ -1047,6 +1048,7 @@ export const MistralPoolPlugin = async (_input, options) => {
           }, null, 2);
         },
       },
+      ...createMagpieFsTools({ roots: opts.fsRoots }),
     },
   };
 };

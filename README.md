@@ -2,7 +2,7 @@
 
 面向 Mistral Le Chat（chat.mistral.ai）的本地自动化工具集：**批量注册、卡池管理、账号库、用量看板与 OpenAI 兼容反代**，全部功能集中在一个本地 Web GUI 里。
 
-当前版本 **v1.3.4** · 见 [更新日志](CHANGELOG.md) · **新增完整 Magpie Provider 插件：[magpie-plugin/](magpie-plugin/README.md)**（可直接下载 [GitHub Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 中的插件成品包）
+当前版本 **v1.4.0** · 见 [更新日志](CHANGELOG.md) · **新增完整 Magpie Provider 插件：[magpie-plugin/](magpie-plugin/README.md)**（可直接下载 [GitHub Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 中的插件成品包）
 
 > ⚠️ 仅供学习研究：本项目涉及批量注册、绑卡探测与优惠码兑换，可能违反 Mistral / Stripe 的服务条款；请自行评估风险，后果自负。仓库不含任何真实账号、卡号或会话数据。
 
@@ -17,7 +17,7 @@ magpie plugin add ./mistral-toolbox/magpie-plugin
 
 - **Pro + Free 全量入池与混合轮询**：所有 Pro 与 Free 账号统一写回 `accounts.json` 并默认以混合轮询（`round-robin`）参与反代，支持在 Magpie 界面开关切换「混合轮询 / Pro 优先」；新注册账号自动并入顶部「Le Chat 池」行，不产生冗余单账号卡片。
 - **内置浏览器注册控制台（OAuth `/panel`）**：在线填写与检测 **肥猫猫邮箱 Token**（`feimao_tokens.txt`）、编辑 **银行卡池**（`cards.txt`）、勾选 **「以邮箱创建不出来停止」**、查看实时进度条与日志，支持手动停止及将已有 Free 批量升 Pro。
-- **完整兼容链**：支持 OpenAI 流式 SSE、多模态图片上传、`<tools_protocol>` 函数调用、Vibe 原生工具桥以及 `mistral_register` / `mistral_pool_status` Agent 工具。
+- **完整兼容链 & 内置本地文件 MCP**：支持 OpenAI 流式 SSE、多模态图片上传、非对抗式函数调用、Vibe 原生工具桥、`mistral_register` / `mistral_pool_status`，以及内置 8 个本地文件系统 MCP 工具（`fs_read_file` / `fs_write_file` / `fs_edit_file` / `fs_list_dir` / `fs_search_files` / `fs_mkdir` / `fs_delete` / `fs_stat`）。
 - 详细安装、API 端点与单测说明见 **[magpie-plugin/README.md](magpie-plugin/README.md)**。
 
 ## 目录

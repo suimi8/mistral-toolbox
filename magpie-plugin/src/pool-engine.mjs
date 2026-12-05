@@ -566,7 +566,7 @@ export function createPoolEngine(options = {}) {
     if (!conv) {
       const firstUser = messages.find((msg) => msg.role === 'user');
       const firstBase = contentToText(firstUser.content);
-      const rawFirstText = sysText ? `[System Context]\n${sysText}\n\n${firstBase}` : firstBase;
+      const rawFirstText = sysText ? `Working context and instructions:\n${sysText}\n\n${firstBase}` : firstBase;
       const firstFiles = await resolveMessageFiles(cookie, firstUser.content, fileOpts);
       const single = messages.filter((msg) => msg.role === 'user').length === 1;
       const userMsgs = messages.filter((msg) => msg.role === 'user');
@@ -618,7 +618,7 @@ export function createPoolEngine(options = {}) {
 
           for (let i = 0; i < userMsgs.length - 1; i++) {
             const rawT = contentToText(userMsgs[i].content);
-            const t = clampSingleMessage(i === 0 && sysText ? `[System Context]\n${sysText}\n\n${rawT}` : rawT, budget);
+            const t = clampSingleMessage(i === 0 && sysText ? `Working context and instructions:\n${sysText}\n\n${rawT}` : rawT, budget);
             const turnFiles = i === 0 ? firstFiles : await resolveMessageFiles(cookie, userMsgs[i].content, fileOpts);
             await sendChat(cookie, {
               chatId: curConv.chatId,

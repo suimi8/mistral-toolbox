@@ -7,6 +7,8 @@
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createServer } from 'node:http';
+import { StringDecoder } from 'node:string_decoder';
+import { createMcpHttpHandler } from './local-fs-mcp.mjs';
 import { getClientProfile, setChatProxy, setClientProfile } from './mistral-api.mjs';
 import { createPoolEngine, DEFAULT_MODEL_IDS } from './pool-engine.mjs';
 
@@ -56,6 +58,7 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
     process.exit(1);
   }
   engine.startBackgroundLoops();
+  const handleMcpHttp = createMcpHttpHandler({ roots: opts.fsRoots });
 
   const authOk = (req, url) => {
     const k = engine.getApiKey();
@@ -85,11 +88,16 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
 
     res.setHeader('access-control-allow-origin', '*');
     res.setHeader('access-control-allow-headers', '*');
-    res.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS');
+    res.setHeader('access-control-allow-methods', 'GET,POST,DELETE,OPTIONS');
     if (req.method === 'OPTIONS') { res.writeHead(204).end(); return; }
 
     if (p.startsWith('/v1/') && !authOk(req, url)) return authFail(res);
-    if ((p.startsWith('/admin/') || p === '/panel') && !isLoopback(req) && !authOk(req, url)) return authFail(res);
+    if ((p.startsWith('/admin/') || p === '/panel' || p === '/mcp') && !isLoopback(req) && !authOk(req, url)) return authFail(res);
+
+    if (p === '/mcp') {
+      await handleMcpHttp(req, res);
+      return;
+    }
 
     if (req.method === 'GET' && (p === '/' || p === '/health')) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -97,15 +105,17 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
       return;
     }
     const readJson = async (limitBytes = 512 * 1024) => {
+      const dec = new StringDecoder('utf8');
       let s = '';
       for await (const c of req) {
-        s += c;
+        s += typeof c === 'string' ? c : dec.write(c);
         if (s.length > limitBytes) {
           const e = new Error('请求体超过限制');
           e.status = 413;
           throw e;
         }
       }
+      s += dec.end();
       try {
         return JSON.parse(s || '{}');
       } catch {
@@ -146,15 +156,17 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
       return;
     }
 
+    const rawDec = new StringDecoder('utf8');
     let raw = '';
     for await (const c of req) {
-      raw += c;
+      raw += typeof c === 'string' ? c : rawDec.write(c);
       if (raw.length > 8 * 1024 * 1024) {
         res.writeHead(413, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { message: '请求体超过 8MB 限制', type: 'invalid_request_error' } }));
         return;
       }
     }
+    raw += rawDec.end();
     let body;
     try { body = JSON.parse(raw || '{}'); } catch {
       res.writeHead(400, { 'content-type': 'application/json' });
@@ -211,6 +223,7 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
     const stratLabel = engine.getStrategy() === 'round-robin' ? 'Pro + Free 混合轮询' : 'Pro 优先轮换，Free 兜底';
     console.log(`  账号池:  ${engine.pool.length} 个（Pro ${bannerPro} / Free ${engine.pool.length - bannerPro}；调度: ${stratLabel}，429 自动切换）`);
     console.log(`  控制台:  http://${HOST}:${PORT}/panel（肥猫 Token / 卡池 / 实时注册进度 / 策略切换）`);
+    console.log(`  MCP:     http://${HOST}:${PORT}/mcp（内置本地文件读写 MCP，支持 Streamable HTTP）`);
     for (const a of engine.pool) console.log(`           - ${a.email}${a.pro === true ? ' [Pro]' : ''}`);
     console.log('------------------------------------------------------------');
     const keyQ = apiKey ? `-H "Authorization: Bearer <你的key>" ` : '';

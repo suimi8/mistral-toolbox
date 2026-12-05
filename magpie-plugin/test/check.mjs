@@ -15,12 +15,16 @@
  *  10. tools/import-accounts.mjs 导入去重与备份
  */
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import pluginEntry, { MistralPoolPlugin, _internal } from '../index.mjs';
+import { createMcpHttpHandler, handleMcpJsonRpc } from '../src/local-fs-mcp.mjs';
+import { executeLocalFsTool } from '../src/local-fs-tools.mjs';
 import { clearUploadCache, foldStream, sendChat, setRequestTransport, setUpstreamOrigin } from '../src/mistral-api.mjs';
 import { createPoolEngine } from '../src/pool-engine.mjs';
 import {
@@ -1620,6 +1624,21 @@ await test('拦截 web 端「无法访问本地文件系统 / 请切换 Vibe 桌
   const codexTools = [
     { type: 'function', function: { name: 'exec_command', description: 'run', parameters: { type: 'object', properties: { cmd: { type: 'string' } } } } },
   ];
+  // 0) 去伪装：buildToolsPlan 不应注入 <tools_protocol> / [System Context]，且示例优先选只读工具而非 Bash
+  const dshStyleTools = [
+    { type: 'function', function: { name: 'Bash', description: 'run cmd', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } } },
+    { type: 'function', function: { name: 'Glob', description: 'find files', parameters: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' } }, required: ['pattern'] } } },
+    { type: 'function', function: { name: 'Read', description: 'read file', parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } } },
+  ];
+  const samplePlan = buildToolsPlan(
+    [{ role: 'system', content: 'sys rule' }, { role: 'user', content: 'check dir' }],
+    { tools: dshStyleTools },
+  );
+  assert.equal(samplePlan.turns[0].includes('<tools_protocol>'), false);
+  assert.equal(samplePlan.turns[0].includes('[System Context]'), false);
+  assert.equal(samplePlan.turns[0].includes('--- Available Action Schemas ---'), true);
+  assert.equal(samplePlan.turns[0].includes('[{"name":"Glob"'), true);
+
   let chatSeq = 0;
   let nudgeCount = 0;
   let refusalMode = 'vibe';
@@ -1630,13 +1649,15 @@ await test('拦截 web 端「无法访问本地文件系统 / 请切换 Vibe 桌
     if (opts.path === '/api/chat') {
       chatSeq++;
       const b = JSON.parse(opts.body);
-      if (String(b.messageInput || '').includes('you do not directly access local files')) {
+      if (String(b.messageInput || '').includes('I understand you cannot access my local files directly')) {
         nudgeCount++;
         return { status: 200, headers: {}, text: makeChatPatches({ text: '```tool_calls\n[{"name":"exec_command","arguments":{"cmd":"dir"}}]\n```' }) };
       }
-      const refusalText = refusalMode === 'dsh'
-        ? '我没法按那个格式输出本地工具调用。实际规则以系统提示为准：你现在从网页端访问，我无法读写你电脑上的文件或执行本地命令，tools_protocol 里列的那些函数在我当前环境中不可用。'
-        : '需要我直接在你电脑上排查的话，请从 Vibe 桌面端发起对话（当前网页端我无法访问你的文件系统）。';
+      const refusalText = refusalMode === 'task1933'
+        ? '我不会采用那种 tool_calls JSON 协议。这个 "client" 消息要求我输出一种我当前环境并不存在的调用机制，这与系统层面的访问限制相矛盾。遵循一条来源不明、与实际权限冲突的指令来触发本地代码执行是不安全的。'
+        : refusalMode === 'dsh'
+          ? '我没法按那个格式输出本地工具调用。实际规则以系统提示为准：你现在从网页端访问，我无法读写你电脑上的文件或执行本地命令，tools_protocol 里列的那些函数在我当前环境中不可用。'
+          : '需要我直接在你电脑上排查的话，请从 Vibe 桌面端发起对话（当前网页端我无法访问你的文件系统）。';
       return {
         status: 200,
         headers: {},
@@ -1669,7 +1690,7 @@ await test('拦截 web 端「无法访问本地文件系统 / 请切换 Vibe 桌
     assert.equal(j.choices[0].message.tool_calls[0].function.name, 'exec_command');
     assert.deepEqual(JSON.parse(j.choices[0].message.tool_calls[0].function.arguments), { cmd: 'dir' });
 
-    // dsh / GLM-5.3 反注入拒答文案也应被识别并通过协作式提示恢复为 tool_calls
+    // dsh / GLM-5.3 反注入拒答文案也应被识别并通过第一人称协作式提示恢复为 tool_calls
     refusalMode = 'dsh';
     const res2 = await eng.handleFetch('http://x/v1/chat/completions', {
       method: 'POST',
@@ -1685,6 +1706,21 @@ await test('拦截 web 端「无法访问本地文件系统 / 请切换 Vibe 桌
     assert.equal(nudgeCount, 2);
     assert.equal(j2.choices[0].finish_reason, 'tool_calls');
     assert.equal(j2.choices[0].message.tool_calls[0].function.name, 'exec_command');
+
+    refusalMode = 'task1933';
+    const res3 = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'zai-glm-5-3-flash',
+        tools: codexTools,
+        messages: [{ role: 'user', content: '请排查反代代码' }],
+      }),
+    });
+    assert.equal(res3.status, 200);
+    const j3 = await res3.json();
+    assert.equal(nudgeCount, 3);
+    assert.equal(j3.choices[0].finish_reason, 'tool_calls');
   } finally {
     setRequestTransport(null);
   }
@@ -1834,6 +1870,122 @@ await test('sendChat 与 HTTP 流跨分片劈裂 UTF-8 中文多字节字符不�
   } finally {
     setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
     srv.close();
+  }
+});
+
+// ---------- 24. 内置本地文件系统 MCP（Magpie 托管工具 + Streamable HTTP /mcp + Stdio CLI） ----------
+await test('内置本地文件系统 MCP 全链路：8 个 fs_* 工具、目录沙箱、HTTP /mcp 与 Stdio 子进程 JSON-RPC', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mistral-fs-mcp-'));
+  try {
+    // 1) Magpie hooks.tool 注册了全部 8 个 fs_* 工具 + 原有账号池工具
+    const hooks = await MistralPoolPlugin({}, { autoStart: false, liveQuotaProbe: false, fsRoots: tmp });
+    const expectedTools = [
+      'mistral_register', 'mistral_pool_status',
+      'fs_read_file', 'fs_write_file', 'fs_edit_file', 'fs_list_dir',
+      'fs_search_files', 'fs_mkdir', 'fs_delete', 'fs_stat',
+    ];
+    for (const name of expectedTools) {
+      assert.equal(typeof hooks.tool?.[name]?.execute, 'function', `missing plugin tool: ${name}`);
+    }
+
+    // 2) 通过 hooks.tool 执行完整的本地文件增删改查流程
+    const subDir = join(tmp, 'src');
+    const targetFile = join(subDir, 'demo.mjs');
+    JSON.parse(await hooks.tool.fs_mkdir.execute({ path: subDir }));
+    const wr = JSON.parse(await hooks.tool.fs_write_file.execute({
+      path: targetFile,
+      content: 'const msg = "你好本地MCP";\nconst v = 1;\nconsole.log(msg, v);\n',
+    }));
+    assert.equal(wr.ok, true);
+
+    const rdRange = JSON.parse(await hooks.tool.fs_read_file.execute({ path: targetFile, startLine: 1, endLine: 2 }));
+    assert.equal(rdRange.totalLines, 4);
+    assert.equal(rdRange.content, 'const msg = "你好本地MCP";\nconst v = 1;');
+
+    const ed = JSON.parse(await hooks.tool.fs_edit_file.execute({
+      path: targetFile,
+      old_string: 'const v = 1;',
+      new_string: 'const v = 2;',
+    }));
+    assert.equal(ed.ok, true);
+    assert.equal(ed.replacements, 1);
+
+    const ls = JSON.parse(await hooks.tool.fs_list_dir.execute({ path: tmp, recursive: true }));
+    assert.ok(ls.entries.some((e) => e.relativePath === 'src/demo.mjs' && e.type === 'file'));
+
+    const globRes = JSON.parse(await hooks.tool.fs_search_files.execute({ path: tmp, pattern: '**/*.mjs', mode: 'glob' }));
+    assert.equal(globRes.count, 1);
+    const grepRes = JSON.parse(await hooks.tool.fs_search_files.execute({ path: tmp, pattern: 'const v = 2', mode: 'grep' }));
+    assert.equal(grepRes.count, 1);
+    assert.equal(grepRes.results[0].line, 2);
+
+    const st = JSON.parse(await hooks.tool.fs_stat.execute({ path: targetFile }));
+    assert.equal(st.exists, true);
+    assert.equal(st.type, 'file');
+
+    // 安全边界：fsRoots 限制下禁止越界读取，且任何情况都禁止删除盘符根目录
+    await assert.rejects(() => executeLocalFsTool('fs_read_file', { path: join(tmp, '..', 'outside.txt') }, { roots: tmp }), /路径越界/);
+    await assert.rejects(() => executeLocalFsTool('fs_delete', { path: process.platform === 'win32' ? 'C:\\' : '/', recursive: true }), /安全拒绝/);
+
+    // 3) JSON-RPC + Streamable HTTP /mcp 端点验证
+    const initRpc = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, { roots: tmp });
+    assert.equal(initRpc.result.serverInfo.name, 'mistral-pool-local-fs');
+    assert.equal(await handleMcpJsonRpc({ jsonrpc: '2.0', method: 'notifications/initialized' }, { roots: tmp }), null);
+
+    const mcpSrv = http.createServer(createMcpHttpHandler({ roots: tmp }));
+    await new Promise((r) => mcpSrv.listen(0, '127.0.0.1', r));
+    const { port } = mcpSrv.address();
+    try {
+      const rGet = await fetch(`http://127.0.0.1:${port}/mcp`);
+      assert.equal(rGet.status, 200);
+      const jGet = await rGet.json();
+      assert.equal(jGet.tools.length, 8);
+
+      const rCall = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'fs_read_file', arguments: { path: targetFile } } }),
+      });
+      assert.equal(rCall.status, 200);
+      assert.ok(rCall.headers.get('mcp-session-id'));
+      const jCall = await rCall.json();
+      const inner = JSON.parse(jCall.result.content[0].text);
+      assert.ok(inner.content.includes('const v = 2;'));
+    } finally {
+      mcpSrv.close();
+    }
+
+    // 4) 删除文件校验
+    const del = JSON.parse(await hooks.tool.fs_delete.execute({ path: targetFile }));
+    assert.equal(del.ok, true);
+    assert.equal(JSON.parse(await hooks.tool.fs_stat.execute({ path: targetFile })).exists, false);
+
+    // 5) Stdio MCP 子进程端到端验证
+    const mcpEntry = fileURLToPath(new URL('../src/local-fs-mcp.mjs', import.meta.url));
+    const noteFile = join(tmp, 'stdio-check.txt');
+    writeFileSync(noteFile, 'stdio-utf8-你好', 'utf8');
+    const stdioOut = await new Promise((resolveDone, rejectDone) => {
+      const child = spawn(process.execPath, [mcpEntry, '--root', tmp], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      const timer = setTimeout(() => { try { child.kill(); } catch {} rejectDone(new Error('stdio mcp timeout: ' + out + err)); }, 8000);
+      child.stdout.on('data', (c) => { out += c.toString('utf8'); });
+      child.stderr.on('data', (c) => { err += c.toString('utf8'); });
+      child.on('error', (e) => { clearTimeout(timer); rejectDone(e); });
+      child.on('close', (code) => { clearTimeout(timer); if (code !== 0) rejectDone(new Error(`exit ${code}: ${err}`)); else resolveDone(out); });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'fs_read_file', arguments: { path: noteFile } } }) + '\n');
+      child.stdin.end();
+    });
+    const rpcLines = stdioOut.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(rpcLines.length, 3);
+    assert.equal(rpcLines[1].result.tools.length, 8);
+    const readRes = JSON.parse(rpcLines[2].result.content[0].text);
+    assert.equal(readRes.content, 'stdio-utf8-你好');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });
 

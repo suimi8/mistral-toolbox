@@ -24,7 +24,7 @@
 - **完整协议与 Agent 工具链兼容**：
   - 支持流式 SSE（Pre-output Commit：流前 429/401/403 真实透传状态码、TTFT 准确统计、`include_usage` 估算）、`temperature`、`reasoning_effort`、`stop`（含流式边界 holdback）、`max_tokens`、`response_format`；
   - **多模态图片**：支持 OpenAI `image_url`（HTTPS / Base64 Data URI）与 Anthropic `image` 块，自动完成 Le Chat `file.uploadFile -> Blob PUT -> file.confirmUpload` 并按账号 + 内容哈希缓存 45 分钟，切号自动重传；
-  - **双通道工具调用**：支持 `<tools_protocol>` 函数调用、`tool_choice` / `parallel_tool_calls: false` 与 **Vibe 原生工具桥**（自动映射 `bash`/`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`search_tool_functions` 并改写沙盒路径）。
+  - **双通道工具调用 & 内置本地文件系统 MCP**：支持非对抗式 Action Schemas 文本协议、`tool_choice` / `parallel_tool_calls: false` 与 **Vibe 原生工具桥**（自动映射并改写沙盒路径）；插件同时内置 **零依赖本地文件系统 MCP Server**（8 个 `fs_*` 工具：读取、写入、编辑、列目录、Glob/Grep 搜索、建目录、删除、Stat），同时通过 Magpie 托管工具（`/mcp/magpie/tools`）、反代 HTTP `/mcp` 与独立 Stdio CLI（`mistral-fs-mcp`）三种方式提供。
 
 ---
 
@@ -45,7 +45,7 @@
 ### 1. 安装插件到 Magpie
 
 **方式 A（推荐）：从 GitHub Releases 下载成品包直接安装**
-1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-1.3.4.zip`（或 `.tgz`）。
+1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-1.4.0.zip`（或 `.tgz`）。
 2. 解压后执行：
    ```sh
    magpie plugin add ./magpie-provider-mistral-pool
@@ -131,6 +131,11 @@ node magpie-plugin/tools/inspect-pool.mjs --accounts ./accounts.json
 
 # 5. 将 accounts.json 批量导入 Magpie 原生 plugin-auth.json（去重 + 自动备份）
 node magpie-plugin/tools/import-accounts.mjs ./accounts.json --dry-run
+
+# 6. 启动独立 Stdio 本地文件系统 MCP（可选 --root 限制访问根目录，默认允许完整本机路径）
+node magpie-plugin/src/local-fs-mcp.mjs
+# 或限制仅访问指定目录：
+node magpie-plugin/src/local-fs-mcp.mjs --root D:\Downloads\Dia
 ```
 
 ---
@@ -148,15 +153,23 @@ node magpie-plugin/tools/import-accounts.mjs ./accounts.json --dry-run
 | `accountsFile` | 自动探测 | 显式指定 `accounts.json` 路径 |
 | `proOnly` | `false` | 设为 `true` 则只加载 Pro 账号；默认 `false` 加载全部 Pro 与 Free |
 | `poolStrategy` | 由 UI 开关控制（默认 `round-robin`） | 显式固定为 `'round-robin'` 或 `'pro-first'` |
-| `clientProfile` | `'web'` | `'web'` 或 `'desktop'`（附带 `LeChat-Desktop/1.6.0` UA 标记） |
+| `clientProfile` | `'desktop'` | `'desktop'`（默认，附带 `LeChat-Desktop/1.6.0` UA 标记）或 `'web'` |
+| `fsRoots` | 无 | 可选：限制内置 `fs_*` 本地文件 MCP 允许访问的目录（逗号/分号分隔或设 `MISTRAL_FS_ROOTS`） |
 | `proxy` | 无 | 可选 HTTP 出口代理，如 `http://127.0.0.1:7897` |
 | `exposeReasoning` | `false` | 是否将隐藏推理流以 `reasoning_content` 透传 |
 | `liveQuotaProbe` | `true` | 本地记录重置日过期时是否轻量探活更新额度窗口 |
 | `maxConcurrency` | `4` | 单个凭据卡片最大并发请求数 |
 
-### 暴露给 Agent 的工具
-- `mistral_register`：支持参数 `count`（`0` 代表直到邮箱耗尽）、`untilMailboxExhausted`、`maxCount`、`mode`（`auto|free|pro`）、`feimaoTokens`、`card`、`promoCode`、`proxy`、`dryRun`。
-- `mistral_pool_status`：查看账号库总计、有效入池数、Pro/Free 分布及可用银行卡数量。
+### 暴露给 Agent 的工具 & 内置本地文件 MCP
+- **账号池管理**：
+  - `mistral_register`：支持参数 `count`（`0` 代表直到邮箱耗尽）、`untilMailboxExhausted`、`maxCount`、`mode`（`auto|free|pro`）、`feimaoTokens`、`card`、`promoCode`、`proxy`、`dryRun`。
+  - `mistral_pool_status`：查看账号库总计、有效入池数、Pro/Free 分布及可用银行卡数量。
+- **内置本地文件系统 MCP（8 个工具，零外部依赖）**：
+  - `fs_read_file`、`fs_write_file`、`fs_edit_file`、`fs_list_dir`、`fs_search_files`（支持 `glob` 与 `grep`）、`fs_mkdir`、`fs_delete`、`fs_stat`。
+  - **三种接入方式**：
+    1. **Magpie 原生托管 MCP（零配置即用）**：插件加载后自动暴露在 `http://127.0.0.1:3425/mcp/magpie/tools`（工具名带 `magpie-plugin_fs_*` 前缀）。
+    2. **本地反代 Streamable HTTP MCP**：`http://127.0.0.1:8799/mcp`（支持 `initialize` / `tools/list` / `tools/call`）。
+    3. **独立 Stdio MCP CLI**：`node magpie-plugin/src/local-fs-mcp.mjs`（或全局安装后的 `mistral-fs-mcp`），可直接写入任意支持 Stdio MCP 的客户端配置中。
 
 ---
 
@@ -177,6 +190,7 @@ node magpie-plugin/tools/import-accounts.mjs ./accounts.json --dry-run
 | `/admin/register` · `/admin/register/:id` | `GET` / `POST` | 启动异步/同步注册或已有 Free 升级任务，轮询实时进度与日志 |
 | `/admin/register/:id/stop` | `POST` | 中止正在运行的批量注册任务 |
 | `/admin/profile` · `/admin/reload` · `/admin/usage` | `GET` / `POST` | 切换 UA 形态、热重载账号库、查看估算 Token 用量 |
+| `/mcp` | `GET` / `POST` / `DELETE` | 内置本地文件系统 MCP Server（Streamable HTTP + JSON-RPC 2.0） |
 
 ---
 
@@ -191,7 +205,9 @@ magpie-plugin/
 ├── .gitignore                # 忽略本地账号/卡池/Token/日志等敏感运行时文件
 ├── src/
 │   ├── mistral-api.mjs       # chat.mistral.ai HTTP/2 通信、CONNECT 代理、多模态上传、6200 限速识别
-│   ├── tools-bridge.mjs      # OpenAI tools <-> <tools_protocol> 与 Vibe 原生工具桥接
+│   ├── tools-bridge.mjs      # OpenAI tools <-> 非对抗式 Action Schemas 与 Vibe 原生工具桥接
+│   ├── local-fs-tools.mjs    # 内置零依赖本地文件系统 8 工具核心实现与可选根目录沙箱
+│   ├── local-fs-mcp.mjs      # 内置本地文件系统 MCP Server（Stdio CLI + Streamable HTTP）
 │   ├── pool-engine.mjs       # 账号池调度、会话自愈、统计汇总与统一 /admin/* 路由核心
 │   ├── proxy-server.mjs      # 独立 OpenAI 兼容 HTTP 反代与控制台服务器
 │   ├── panel-html.mjs        # 零 CDN 自包含控制台前端页面（HTML/CSS/JS）

@@ -28,7 +28,7 @@ const SEC_CH_UA = '"Not:A-Brand";v="8", "Chromium";v="156", "Microsoft Edge";v="
 const DESKTOP_UA_SUFFIX = 'LeChat-Desktop/1.6.0 (win32; production; x86_64)';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0';
 
-let clientProfile = 'web';
+let clientProfile = 'desktop';
 export function setClientProfile(p) { clientProfile = p === 'desktop' ? 'desktop' : 'web'; }
 export function getClientProfile() { return clientProfile; }
 

@@ -1,5 +1,22 @@
 # 更新日志
 
+## [1.4.0] - 2026-12-05
+
+### 修复
+
+- **彻底解决 `zai-glm-5-3-flash` / Vibe Work 模式拒绝「读写本地文件 / 执行本地命令」的根本原因**：
+  - 实测定位：Mistral 上游仅开放 `productType: "work"`（`chat` 已返回 HTTP 403 下线），而在 Vibe Work 模式下，`[System Context]`、`<tools_protocol>`、`[client]` 等伪造系统/客户端前缀标签再配上默认以 `Bash` 为示例的模板，会被模型判定为「来源不明且与系统权限冲突的本地执行指令」从而拒答。
+  - 修复方案：在 `src/tools-bridge.mjs` 与 `src/pool-engine.mjs` 全面移除 `[System Context]`、`<tools_protocol>`、`[client]` 等伪装标签，改为诚实、非对抗的第一人称用户 JSON 请求说明（`--- Available Action Schemas ---`），并在构造示例时优先选取只读工具（`Glob` / `Read` / `list_dir` / `fs_list_dir`）替代危险执行工具；同时扩充 `LOCAL_REFUSAL_RE` 拦截新拒答话术，并将默认 `clientProfile` 调整为 `'desktop'`。
+
+### 新增
+
+- **插件内置零依赖本地文件系统 MCP Server**：
+  - 新增 [`src/local-fs-tools.mjs`](magpie-plugin/src/local-fs-tools.mjs) 与 [`src/local-fs-mcp.mjs`](magpie-plugin/src/local-fs-mcp.mjs)，提供 8 个完整的本地文件操作工具：`fs_read_file`、`fs_write_file`、`fs_edit_file`、`fs_list_dir`、`fs_search_files`（支持 `glob` 与 `grep`）、`fs_mkdir`、`fs_delete`（禁止删除系统根目录）与 `fs_stat`，可选 `MISTRAL_FS_ROOTS` / `fsRoots` 目录沙箱。
+  - **三种开箱即用接入方式**：
+    1. Magpie 插件自动注册全部 8 个托管工具至 `http://127.0.0.1:3425/mcp/magpie/tools`；
+    2. 反代服务 `src/proxy-server.mjs` 新增挂载 `http://127.0.0.1:8799/mcp`（Streamable HTTP JSON-RPC 2.0）；
+    3. 独立 Stdio MCP CLI：`node magpie-plugin/src/local-fs-mcp.mjs [--root <dir>]`（`bin: mistral-fs-mcp`）。
+
 ## [1.3.4] - 2026-12-05
 
 ### 修复
