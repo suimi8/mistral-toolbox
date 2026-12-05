@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.4.2] - 2026-12-05
+
+### 修复
+
+- **修复 `write` / `edit` 工具参数内含 Markdown 三反引号代码块（如 ```` ```powershell ````）时被腰斩截断并向 `dsh` 泄漏 JSON/KaTeX 乱码的问题**：
+  - 原 `TOOLCALL_BLOCK_RE` / `ANY_FENCE_BLOCK_RE` 采用懒惰正则 `[\s\S]*?` 匹配首个 ```` ``` ````，当写入的 Markdown 文档内部出现 `\n```powershell\n...` 时会在第一个内部三反引号处提前闭合，导致写入的文件被腰斩截断，后半截含 `$exitIp` / `$ipv6` / `$icmp` 与 `\n` 的 JSON 原文泄漏进对话界面，进而被 `dsh` 的 KaTeX 数学引擎渲染为红色 `\n` 与 `ÏPv6` 等看似乱码的数学公式。
+  - 在 `src/tools-bridge.mjs` 新增 JSON 字符串感知的围栏提取函数 `findFencedBlocks`（优先通过 `findBalancedJsonEnd` 跳过 JSON 字符串内部的反引号并校验闭合围栏行；畸形 JSON 兜底时也按独立闭合行与结尾 `]`/`}` 选择真正结束位置），并同步接入 `extractToolCalls`、`looksLikeBrokenToolCall` 与 `liveSendWithNudge`。
+
 ## [1.4.1] - 2026-12-05
 
 ### 修复

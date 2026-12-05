@@ -9,8 +9,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { sendChat, foldStream, extractVisibleText } from './mistral-api.mjs';
 
-export const TOOLCALL_BLOCK_RE = /```(?:tool_calls|tool_call)[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?```/g;
-const ANY_FENCE_BLOCK_RE = /```(?:json)?[ \t]*\r?\n([\s\S]*?)(?:\r?\n)?```/g;
+export const TOOLCALL_BLOCK_RE = /(?:^|\r?\n)[ \t]*(`{3,})(?:tool_calls|tool_call)[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*\1[ \t]*(?=\r?\n|$)/g;
+const ANY_FENCE_BLOCK_RE = /(?:^|\r?\n)[ \t]*(`{3,})(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*\1[ \t]*(?=\r?\n|$)/g;
+const OPEN_TOOLCALL_FENCE_RE = /(?:^|\r?\n)[ \t]*(`{3,})(?:tool_calls|tool_call)[ \t]*\r?\n/g;
+const OPEN_ANY_FENCE_RE = /(?:^|\r?\n)[ \t]*(`{3,})(?:json)?[ \t]*\r?\n/g;
 const XML_TOOLCALL_RE = /<(?:tool_call|function_call|invoke)\b[^>]*>([\s\S]*?)<\/(?:tool_call|function_call|invoke)>/gi;
 const BARE_TOOLCALL_START_RE = /[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:/g;
 
@@ -704,23 +706,101 @@ function parseBlockItems(rawJson, declaredNames = null, requireDeclared = false)
   return cur;
 }
 
+/**
+ * JSON 字符串感知的围栏提取：优先按括号配对跳过 JSON 字符串内部的 ``` 代码块，
+ * 避免 write/edit 参数含 Markdown 代码围栏时被正则懒惰匹配腰斩并泄漏后续原文。
+ */
+function findFencedBlocks(raw, mode = 'tool_calls') {
+  const s = String(raw || '');
+  const out = [];
+  const openRe = mode === 'any' ? OPEN_ANY_FENCE_RE : OPEN_TOOLCALL_FENCE_RE;
+  openRe.lastIndex = 0;
+  let m;
+  while ((m = openRe.exec(s))) {
+    const leadNl = m[0][0] === '\r' ? 2 : (m[0][0] === '\n' ? 1 : 0);
+    const blockStart = m.index + leadNl;
+    const fenceLen = m[1].length;
+    const bodyStart = m.index + m[0].length;
+
+    let jsonStart = bodyStart;
+    while (jsonStart < s.length && ' \t\r\n'.includes(s[jsonStart])) jsonStart++;
+
+    if (jsonStart < s.length && (s[jsonStart] === '[' || s[jsonStart] === '{')) {
+      let pos = jsonStart;
+      let lastValidEnd = -1;
+      while (pos < s.length && (s[pos] === '[' || s[pos] === '{')) {
+        const end = findBalancedJsonEnd(s, pos);
+        if (end < 0) { lastValidEnd = -1; break; }
+        lastValidEnd = end;
+        pos = end + 1;
+        while (pos < s.length && ' \t\r\n,'.includes(s[pos])) pos++;
+      }
+      if (lastValidEnd >= 0) {
+        const afterJson = s.slice(lastValidEnd + 1);
+        const closeRe = new RegExp(`^[ \\t]*(?:\\r?\\n[ \\t]*)*\\\`{${fenceLen},}[ \\t]*(?=\\r?\\n|$)`);
+        const cm = closeRe.exec(afterJson);
+        if (cm) {
+          const closeEnd = lastValidEnd + 1 + cm[0].length;
+          out.push({ start: blockStart, end: closeEnd, body: s.slice(bodyStart, lastValidEnd + 1) });
+          openRe.lastIndex = closeEnd;
+          continue;
+        }
+      }
+    }
+
+    // 兜底：围栏内 JSON 轻微畸形时，收集下一个开围栏前的候选闭合行，避免被内部 Markdown 围栏提前截断
+    let limitIdx = s.length;
+    if (mode === 'tool_calls') {
+      const nextProbe = new RegExp(`(?:^|\\r?\\n)[ \\t]*\\\`{3,}(?:tool_calls|tool_call)[ \\t]*\\r?\\n`, 'g');
+      nextProbe.lastIndex = bodyStart;
+      const nm = nextProbe.exec(s);
+      if (nm) limitIdx = nm.index;
+    }
+
+    const closeLineRe = new RegExp(`(?:^|\\r?\\n)[ \\t]*\\\`{${fenceLen},}[ \\t]*(?=\\r?\\n|$)`, 'g');
+    closeLineRe.lastIndex = bodyStart;
+    const cands = [];
+    let cm;
+    while ((cm = closeLineRe.exec(s)) && cm.index < limitIdx) {
+      const cLead = cm[0][0] === '\r' ? 2 : (cm[0][0] === '\n' ? 1 : 0);
+      cands.push({
+        lineStart: cm.index + cLead,
+        end: cm.index + cm[0].length,
+        body: s.slice(bodyStart, cm.index + cLead),
+      });
+    }
+    if (cands.length) {
+      let chosen = null;
+      for (let k = cands.length - 1; k >= 0; k--) {
+        if (/[}\]]\s*$/.test(cands[k].body)) {
+          chosen = cands[k];
+          break;
+        }
+      }
+      if (!chosen) chosen = cands[cands.length - 1];
+      out.push({ start: blockStart, end: chosen.end, body: chosen.body });
+      openRe.lastIndex = chosen.end;
+    }
+  }
+  return out;
+}
+
 export function extractToolCalls(text, declaredNames = null) {
   const raw = String(text || '');
   const calls = [];
   let content = '';
   let last = 0;
-  TOOLCALL_BLOCK_RE.lastIndex = 0;
-  let m;
-  while ((m = TOOLCALL_BLOCK_RE.exec(raw))) {
-    const cur = parseBlockItems(m[1], declaredNames, false);
+  for (const blk of findFencedBlocks(raw, 'tool_calls')) {
+    const cur = parseBlockItems(blk.body, declaredNames, false);
     if (!cur.length) continue;
-    content += raw.slice(last, m.index);
-    last = m.index + m[0].length;
+    content += raw.slice(last, blk.start);
+    last = blk.end;
     calls.push(...cur);
   }
   if (!calls.length) {
     content = '';
     last = 0;
+    let m;
     XML_TOOLCALL_RE.lastIndex = 0;
     while ((m = XML_TOOLCALL_RE.exec(raw))) {
       const cur = parseBlockItems(m[1], declaredNames, false);
@@ -733,18 +813,18 @@ export function extractToolCalls(text, declaredNames = null) {
   if (!calls.length && declaredNames && declaredNames.size > 0) {
     content = '';
     last = 0;
-    ANY_FENCE_BLOCK_RE.lastIndex = 0;
-    while ((m = ANY_FENCE_BLOCK_RE.exec(raw))) {
-      const cur = parseBlockItems(m[1], declaredNames, true);
+    for (const blk of findFencedBlocks(raw, 'any')) {
+      const cur = parseBlockItems(blk.body, declaredNames, true);
       if (!cur.length) continue;
-      content += raw.slice(last, m.index);
-      last = m.index + m[0].length;
+      content += raw.slice(last, blk.start);
+      last = blk.end;
       calls.push(...cur);
     }
   }
   if (!calls.length && declaredNames && declaredNames.size > 0) {
     content = '';
     last = 0;
+    let m;
     BARE_TOOLCALL_START_RE.lastIndex = 0;
     while ((m = BARE_TOOLCALL_START_RE.exec(raw))) {
       if (m.index < last) continue;
@@ -1125,9 +1205,9 @@ export function normalizeCallArgs(toolDef, args, clientCwd) {
 
 export function looksLikeBrokenToolCall(text) {
   const t = String(text || '');
-  if (/(?:^|\n)[ \t]*```(?:tool_calls|tool_call)[ \t]*(?:\r?\n|$)/.test(t)) {
-    TOOLCALL_BLOCK_RE.lastIndex = 0;
-    if (TOOLCALL_BLOCK_RE.exec(t) === null) return true;
+  if (/(?:^|\n)[ \t]*`{3,}(?:tool_calls|tool_call)[ \t]*(?:\r?\n|$)/.test(t)) {
+    const blocks = findFencedBlocks(t, 'tool_calls');
+    if (!blocks.length) return true;
     const extracted = extractToolCalls(t);
     return !extracted.calls.length;
   }
@@ -1137,11 +1217,9 @@ export function looksLikeBrokenToolCall(text) {
     const extracted = extractToolCalls(t);
     return !extracted.calls.length;
   }
-  if (/```(?:json)?[ \t]*\r?\n/.test(t)) {
-    ANY_FENCE_BLOCK_RE.lastIndex = 0;
-    let fm;
-    while ((fm = ANY_FENCE_BLOCK_RE.exec(t))) {
-      if (parseBlockItems(fm[1], null, false).length) return false;
+  if (/(?:^|\n)[ \t]*`{3,}(?:json)?[ \t]*\r?\n/.test(t)) {
+    for (const blk of findFencedBlocks(t, 'any')) {
+      if (parseBlockItems(blk.body, null, false).length) return false;
     }
   }
   if (/(?:^|\n)[ \t]*[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:[\s\S]*"(?:arguments|parameters)"[ \t\r\n]*:/.test(t)) {
@@ -1206,11 +1284,9 @@ export async function liveSendWithNudge(cookie, conv, liveText, m, opts = {}) {
     return r;
   }
 
-  TOOLCALL_BLOCK_RE.lastIndex = 0;
-  const hasCallsBlock = TOOLCALL_BLOCK_RE.test(String(text))
+  const hasCallsBlock = findFencedBlocks(String(text), 'tool_calls').length > 0
     || /<(?:tool_call|function_call|invoke)\b/i.test(String(text))
     || /(?:^|\n)[ \t]*[\[{][ \t\r\n]*(?:\{[ \t\r\n]*)?"(?:name|function)"[ \t\r\n]*:/.test(String(text));
-  TOOLCALL_BLOCK_RE.lastIndex = 0;
 
   const sandboxClaim = /(?:Vibe\s*沙盒|canvases\/|访问不到|无法访问|没法(?:直接)?(?:读取|读写)|桌面(?:应用|端)[^\n。]*?(?:不支持|尚未))/i.test(String(text));
   if (hasSpec && !hasCallsBlock && LOCAL_REFUSAL_RE.test(String(text)) && (!nativeCalls.length || sandboxClaim)) {

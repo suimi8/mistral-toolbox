@@ -34,6 +34,7 @@ import {
   compactTurnsToTranscript,
   detectClientCwd,
   extractClientTools,
+  extractToolCalls,
   looksLikeBrokenToolCall,
   mapNativeCallToClient,
   normalizeCallArgs,
@@ -2120,6 +2121,61 @@ await test('dsh 越狱块剥离、连续 4 条 user 合并、47 工具 schema �
   } finally {
     setRequestTransport(null);
   }
+});
+
+// ---------- 26. write/edit JSON 字符串内部包含三反引号 Markdown 代码块时不提前截断或泄漏乱码 ----------
+await test('write/edit 工具参数内含 ```powershell 代码块与 $ 变量时完整提取且不向正文泄漏 JSON/KaTeX 片段', async () => {
+  const mdBody = [
+    '# Kill Switch Guide',
+    '',
+    '```powershell',
+    '$exitIp = (curl -s https://ipinfo.io/ip)',
+    '$ipv6 = (curl -s -6 --max-time 5 https://ifconfig.co 2>$null)',
+    '$icmp = Test-Connection 1.1.1.1 -Count 1 -Quiet',
+    '"出口 IP: $exitIp\\nIPv6 直连: $(if($ipv6){\'泄漏!\'}else{\'无\'})\\nICMP 直连: $(if($icmp){\'可能泄漏(视策略)\'}else{\'已拦\'})"',
+    '```',
+    '',
+    '## 3. 配置漂移监控（轻量版）',
+    '- 校验代理配置文件哈希：`Get-FileHash config.yaml -Algorithm SHA256`',
+    '',
+    '## 4. 推荐组合（最简单）',
+    '1. Clash Verge Rev 开 TUN + strict-route。',
+    '2. Windows 防火墙出站默认拒绝。',
+  ].join('\n');
+
+  // Case A: 标准转义 JSON（含多个 \n```powershell ... ```\n 与 $exitIp/$ipv6/$icmp）
+  const jsonPayload = JSON.stringify([{
+    name: 'write',
+    arguments: { file_path: 'E:\\Cage\\kill-switch-guide.md', content: mdBody },
+  }]);
+  const replyA = `现在补上真正的保存——写到你的工作目录：\n\n\`\`\`tool_calls\n${jsonPayload}\n\`\`\``;
+  assert.equal(looksLikeBrokenToolCall(replyA), false);
+  const resA = extractToolCalls(replyA, new Set(['write']));
+  assert.equal(resA.calls.length, 1);
+  assert.equal(resA.calls[0].function.name, 'write');
+  const parsedA = JSON.parse(resA.calls[0].function.arguments);
+  assert.equal(parsedA.content, mdBody);
+  assert.equal(resA.content.includes('$exitIp'), false);
+  assert.equal(resA.content.includes('配置漂移监控'), false);
+  assert.equal(resA.content.includes('现在补上真正的保存'), true);
+
+  // Case B: 畸形 JSON（未转义多行换行 + 真实多行 ```powershell\n...\n``` + 内嵌引号）
+  const malformedInner = '[{"name":"write","arguments":{"file_path":"E:\\Cage\\kill-switch-guide.md","content":"# Guide\n\n```powershell\n$exitIp = (curl -s https://ipinfo.io/ip)\nWrite-Host "IP=$exitIp"\n```\n\n## 4. 推荐组合（最简单）\nDone"}}]';
+  const replyB = `\`\`\`tool_calls\n${malformedInner}\n\`\`\``;
+  assert.equal(looksLikeBrokenToolCall(replyB), false);
+  const resB = extractToolCalls(replyB, new Set(['write']));
+  assert.equal(resB.calls.length, 1);
+  const parsedB = JSON.parse(resB.calls[0].function.arguments);
+  assert.ok(parsedB.content.includes('推荐组合'), 'Case B should keep trailing section after inner ```');
+  assert.equal(resB.content, '');
+
+  // Case C: 无 tag / ```json 围栏中包含 ```powershell 代码块
+  const replyC = `\`\`\`json\n${jsonPayload}\n\`\`\``;
+  assert.equal(looksLikeBrokenToolCall(replyC), false);
+  const resC = extractToolCalls(replyC, new Set(['write']));
+  assert.equal(resC.calls.length, 1);
+  assert.equal(JSON.parse(resC.calls[0].function.arguments).content, mdBody);
+  assert.equal(resC.content, '');
 });
 
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
