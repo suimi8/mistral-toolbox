@@ -175,6 +175,34 @@ export function renderPanelHtml() {
     <div class="stat"><div class="stat-label">当前调度策略</div><div class="stat-val" style="font-size:15px;margin-top:8px" id="stStrat">-</div></div>
   </div>
 
+  <div class="card" id="cfCard" style="border-color:#fed7aa;background:#fffbf5">
+    <h2 style="margin-bottom:8px">
+      <span>🛡️ Cloudflare 手动过盾（CF 盾）</span>
+      <span id="cfBadge" class="badge badge-warn">未配置</span>
+    </h2>
+    <div id="cfAlert" class="muted" style="margin-bottom:10px;line-height:1.55">
+      遇到 <b>Cloudflare 403 / 人机验证</b> 时：1）点击「打开 chat.mistral.ai 手动过盾」在浏览器完成验证；2）按 <code>F12</code> 打开控制台，粘贴运行「复制提取命令」（或从 Application → Cookies 复制 <code>cf_clearance</code>）；3）粘贴到下方并保存。
+    </div>
+    <div class="row">
+      <button type="button" class="btn-primary" onclick="openCfPage()">打开 chat.mistral.ai 手动过盾</button>
+      <button type="button" onclick="copyCfSnippet()">复制浏览器提取命令</button>
+      <button type="button" class="btn-ok" id="btnSaveCf" onclick="saveCfClearance()">保存并生效</button>
+      <button type="button" id="btnTestCf" onclick="testCfClearance()">测试过盾状态</button>
+      <button type="button" class="btn-danger" onclick="clearCfClearance()">清除</button>
+    </div>
+    <div class="row" style="align-items:flex-start">
+      <div class="field" style="flex:2;min-width:260px">
+        <label>cf_clearance（可直接粘贴值、完整 Cookie 串或提取命令输出的 JSON）</label>
+        <input id="cfCookieInput" type="text" placeholder="粘贴 cf_clearance=... 或 {&quot;cookie&quot;:...,&quot;user_agent&quot;:...}" />
+      </div>
+      <div class="field" style="flex:2;min-width:260px">
+        <label>浏览器 User-Agent（需与过盾浏览器一致，留空则默认当前浏览器 UA）</label>
+        <input id="cfUaInput" type="text" placeholder="Mozilla/5.0 ..." />
+      </div>
+    </div>
+    <div id="cfToast" class="toast"></div>
+  </div>
+
   <div class="card">
     <h2>
       <span>自动批量注册（Free + Pro 全部自动写入 accounts.json 并入池）</span>
@@ -917,8 +945,134 @@ async function completeOauth() {
   }
 }
 
+async function refreshCfStatus() {
+  try {
+    const cf = await api('/admin/cf-clearance');
+    const badge = el('cfBadge');
+    const card = el('cfCard');
+    const alertBox = el('cfAlert');
+    if (cf.lastChallengeAt) {
+      badge.textContent = '触发 CF 盾 · 待手动过盾';
+      badge.className = 'badge badge-err';
+      card.style.borderColor = '#fca5a5';
+      card.style.background = '#fef2f2';
+      alertBox.innerHTML = '<strong style="color:var(--err)">最近触发 CF 盾（' + esc(cf.lastChallengeAt) + '）：</strong>' + esc(cf.lastChallengeMsg || '需要手动过盾') + '<br>请点击「打开 chat.mistral.ai 手动过盾」完成验证后，将 <code>cf_clearance</code> 与 <code>User-Agent</code> 填入下方保存。';
+    } else if (cf.configured) {
+      badge.textContent = '已配置 (' + (cf.cookiePreview || 'OK') + ')';
+      badge.className = 'badge badge-ok';
+      card.style.borderColor = '#bbf7d0';
+      card.style.background = '#f0fdf4';
+    } else {
+      badge.textContent = '未配置';
+      badge.className = 'badge badge-warn';
+      card.style.borderColor = '#fed7aa';
+      card.style.background = '#fffbf5';
+    }
+    if (cf.userAgent && !el('cfUaInput').value) {
+      el('cfUaInput').value = cf.userAgent;
+    } else if (!el('cfUaInput').value) {
+      el('cfUaInput').value = navigator.userAgent || '';
+    }
+  } catch {}
+}
+
+async function openCfPage() {
+  const toast = el('cfToast');
+  toast.textContent = '正在用系统浏览器打开 https://chat.mistral.ai/work ...';
+  toast.style.color = 'var(--muted)';
+  try {
+    await api('/admin/cf-clearance/open', { method: 'POST', body: '{}' });
+    toast.textContent = '已打开浏览器，请手动完成 Cloudflare 人机验证后提取 cf_clearance 填入下方';
+    toast.style.color = 'var(--ok)';
+  } catch (e) {
+    window.open('https://chat.mistral.ai/work', '_blank');
+    toast.textContent = '已尝试新标签页打开（' + e.message + '）';
+    toast.style.color = 'var(--warn)';
+  }
+}
+
+async function copyCfSnippet() {
+  const snippet = "copy(JSON.stringify({cookie:document.cookie,user_agent:navigator.userAgent}));console.log('已复制！回到控制台粘贴即可')";
+  const toast = el('cfToast');
+  try {
+    await navigator.clipboard.writeText(snippet);
+    toast.textContent = '已复制提取命令！在过盾后的 chat.mistral.ai 页面按 F12 → Console 粘贴回车，再回到这里粘贴到输入框';
+    toast.style.color = 'var(--ok)';
+  } catch {
+    prompt('请复制以下命令到 chat.mistral.ai 的浏览器控制台 (F12 → Console) 运行：', snippet);
+  }
+}
+
+async function saveCfClearance() {
+  const raw = el('cfCookieInput').value.trim();
+  const ua = el('cfUaInput').value.trim() || navigator.userAgent || '';
+  const toast = el('cfToast');
+  if (!raw) {
+    toast.textContent = '请先粘贴 cf_clearance 值、Cookie 串或 JSON';
+    toast.style.color = 'var(--err)';
+    return;
+  }
+  const btn = el('btnSaveCf');
+  btn.disabled = true;
+  toast.textContent = '正在保存...';
+  toast.style.color = 'var(--muted)';
+  try {
+    let payload = { cf_clearance: raw, user_agent: ua };
+    if (raw.startsWith('{') && raw.endsWith('}')) {
+      try {
+        const j = JSON.parse(raw);
+        payload = { cf_clearance: j.cf_clearance || j.cookie || raw, user_agent: j.user_agent || j.userAgent || ua };
+        if (payload.user_agent) el('cfUaInput').value = payload.user_agent;
+      } catch {}
+    }
+    const r = await api('/admin/cf-clearance', { method: 'POST', body: JSON.stringify(payload) });
+    el('cfCookieInput').value = '';
+    toast.textContent = '已保存并生效：' + (r.cookiePreview || 'OK') + '（点击「测试过盾状态」可立即验证）';
+    toast.style.color = 'var(--ok)';
+    await refreshCfStatus();
+  } catch (e) {
+    toast.textContent = '保存失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testCfClearance() {
+  const btn = el('btnTestCf');
+  const toast = el('cfToast');
+  btn.disabled = true;
+  toast.textContent = '正在向 chat.mistral.ai 探测过盾状态...';
+  toast.style.color = 'var(--muted)';
+  try {
+    const r = await api('/admin/cf-clearance/test', { method: 'POST', body: '{}' });
+    toast.textContent = (r.ok ? '✅ ' : '❌ ') + (r.detail || ('HTTP ' + r.status));
+    toast.style.color = r.ok ? 'var(--ok)' : 'var(--err)';
+    await refreshCfStatus();
+  } catch (e) {
+    toast.textContent = '探测失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function clearCfClearance() {
+  const toast = el('cfToast');
+  try {
+    await api('/admin/cf-clearance', { method: 'DELETE' });
+    el('cfCookieInput').value = '';
+    toast.textContent = '已清除 cf_clearance，恢复默认请求头';
+    toast.style.color = 'var(--ok)';
+    await refreshCfStatus();
+  } catch (e) {
+    toast.textContent = '清除失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  }
+}
+
 async function init() {
-  await Promise.all([refreshStatus(), loadTokens(), loadCards()]);
+  await Promise.all([refreshStatus(), refreshCfStatus(), loadTokens(), loadCards()]);
   try {
     const jList = await api('/admin/register');
     const latest = (jList.jobs || [])[0];

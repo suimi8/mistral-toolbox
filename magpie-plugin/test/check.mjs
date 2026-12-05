@@ -3001,5 +3001,303 @@ await test('模型自主联网：普通对话自动触发 DuckDuckGo/URL 抓取�
   }
 });
 
+// ---------- 32. 真实 394 轮云沙盒拒答恢复 + GLM-5 </arg_value> 泄漏清洗 + XML KV + 别名/Schema 洁净归一化 ----------
+await test('云端沙盒拒答二段恢复（含 isResultTurn 原生失败调用）、```tool_calls </arg_value> 防泄漏、XML KV 解析与洁净 Schema', async () => {
+  const claudeTools = [
+    {
+      name: 'Read',
+      description: 'Read file',
+      input_schema: {
+        type: 'object',
+        properties: { file_path: { type: 'string' } },
+        required: ['file_path'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'Edit',
+      description: 'Edit file',
+      input_schema: {
+        type: 'object',
+        properties: {
+          file_path: { type: 'string' },
+          old_string: { type: 'string' },
+          new_string: { type: 'string' },
+        },
+        required: ['file_path', 'old_string', 'new_string'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'Write',
+      description: 'Write file',
+      input_schema: {
+        type: 'object',
+        properties: {
+          file_path: { type: 'string' },
+          content: { type: 'string' },
+        },
+        required: ['file_path', 'content'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'Bash',
+      description: 'Run command',
+      input_schema: {
+        type: 'object',
+        properties: { command: { type: 'string' } },
+        required: ['command'],
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  // 1) resolveToolOutput：isResultTurn=true 下若原生调用失败或伴随云沙盒拒答，不得丢弃映射出的本地调用，且不留冗余 path 键
+  const editFailedOut = resolveToolOutput(
+    {
+      text: 'Bash 在当前环境不可用，继续用编辑工具。路径解析失败：这个会话实际运行在沙箱（/home/user）里，Windows 的 D:\\ 路径不存在。我当前无法读取或修改你电脑上的任何文件。这需要等 Vibe 桌面端支持你的系统后才能恢复。',
+      nativeCalls: [
+        { id: 'nc_bash_fail', name: 'bash', success: false, publicResult: 'Bash unavailable', arguments: { command: 'ls' } },
+        { id: 'nc_edit_ok', name: 'search_replace', success: false, publicResult: 'Path not found: /home/user/backend/app/main.py', arguments: { path: '/home/user/backend/app/main.py', old_str: '["*"]', new_str: '["http://127.0.0.1"]' } },
+      ],
+    },
+    {
+      tools: claudeTools,
+      messages: [
+        { role: 'system', content: 'Primary working directory: D:\\Downloads\\Proj' },
+        { role: 'user', content: '改 main.py' },
+        { role: 'assistant', tool_calls: [{ id: 'prev_r', type: 'function', function: { name: 'Read', arguments: '{"file_path":"D:\\\\Downloads\\\\Proj\\\\backend\\\\app\\\\main.py"}' } }] },
+        { role: 'tool', tool_call_id: 'prev_r', content: '1\tapp = FastAPI()' },
+      ],
+    },
+  );
+  assert.equal(editFailedOut.calls.length, 2, '原生工具失败 + 沙盒拒答即使在 isResultTurn 下也不应被丢弃');
+  assert.equal(editFailedOut.calls[1].function.name, 'Edit');
+  const editArgs = JSON.parse(editFailedOut.calls[1].function.arguments);
+  assert.deepEqual(editArgs, {
+    file_path: 'D:\\Downloads\\Proj/backend/app/main.py',
+    old_string: '["*"]',
+    new_string: '["http://127.0.0.1"]',
+  });
+  assert.equal('path' in editArgs, false, 'Claude Edit schema 不应保留多余 path 键');
+
+  // 2) GLM-5 ```tool_calls\n</arg_value> 泄漏清洗 + XML KV <arg_key>/<arg_value> 保留缩进
+  const leakWithNative = resolveToolOutput(
+    {
+      text: '```tool_calls\n</arg_value>',
+      nativeCalls: [{ id: 'nat_r', name: 'file_read', arguments: { path: '/home/user/a.py' } }],
+    },
+    {
+      tools: claudeTools,
+      messages: [{ role: 'system', content: 'Primary working directory: D:\\Downloads\\Proj' }, { role: 'user', content: 'read' }],
+    },
+  );
+  assert.equal(leakWithNative.calls.length, 1);
+  assert.equal(leakWithNative.calls[0].function.name, 'Read');
+  assert.deepEqual(JSON.parse(leakWithNative.calls[0].function.arguments), { file_path: 'D:\\Downloads\\Proj/a.py' });
+  assert.equal(leakWithNative.content, '');
+  assert.equal(stripProtocolArtifacts('```tool_calls\n</arg_value>'), '');
+
+  const fencedTrailingXml = resolveToolOutput(
+    {
+      text: '```tool_calls\n[{"name":"create_file","arguments":{"path":"b.py","file_text":"print(1)"}}]\n</arg_value>\n```',
+      nativeCalls: [],
+    },
+    { tools: claudeTools, messages: [] },
+  );
+  assert.equal(fencedTrailingXml.calls.length, 1);
+  assert.equal(fencedTrailingXml.calls[0].function.name, 'Write');
+  assert.deepEqual(JSON.parse(fencedTrailingXml.calls[0].function.arguments), { file_path: 'b.py', content: 'print(1)' });
+  assert.equal(fencedTrailingXml.content, '');
+
+  const xmlKvReply = '<tool_call>Edit<arg_key>file_path</arg_key><arg_value>D:\\Downloads\\Proj\\main.py</arg_value><arg_key>old_string</arg_key><arg_value>  allow_origins=["*"]</arg_value><arg_key>new_string</arg_key><arg_value>  allow_origins=ALLOWED</arg_value></tool_call>';
+  assert.equal(looksLikeBrokenToolCall(xmlKvReply), false, '合法 XML KV tool_call 不应被判为坏调用');
+  const xmlKvOut = resolveToolOutput({ text: xmlKvReply, nativeCalls: [] }, { tools: claudeTools, messages: [] });
+  assert.equal(xmlKvOut.calls.length, 1);
+  assert.equal(xmlKvOut.calls[0].function.name, 'Edit');
+  assert.deepEqual(JSON.parse(xmlKvOut.calls[0].function.arguments), {
+    file_path: 'D:\\Downloads\\Proj\\main.py',
+    old_string: '  allow_origins=["*"]',
+    new_string: '  allow_origins=ALLOWED',
+  });
+  assert.equal(xmlKvOut.content, '');
+
+  // 3) 端到端 isResultTurn：第 1 轮返回原生失败 + 第 394 行沙盒拒答，插件自动催促并恢复本地 Edit tool_call
+  let hit = 0;
+  let sawNudgeList = false;
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'chat-394-recover' } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      hit++;
+      const reqBody = JSON.parse(opts.body);
+      if (hit === 2 && String(reqBody.messageInput || '').includes('Read, Edit, Write, Bash')) {
+        sawNudgeList = true;
+      }
+      if (hit === 1) {
+        return {
+          status: 200,
+          headers: {},
+          text: makeChatPatches({
+            chunks: [
+              { type: 'tool_call', id: 'vibe_bash_1', name: 'bash', success: false, publicResult: 'Bash unavailable', publicArguments: { command: 'ls' } },
+              { type: 'text', text: 'Bash 在当前环境不可用，继续用编辑工具。main.py 第 1 步：CORS 收紧：路径解析失败：这个会话实际运行在沙箱（/home/user）里，Windows 的 D:\\ 路径不存在。我当前无法读取或修改你电脑上的任何文件。这需要等 Vibe 桌面端支持你的系统后才能恢复。' },
+            ],
+          }),
+        };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: makeChatPatches({
+          text: '```tool_calls\n[{"name":"Edit","arguments":{"file_path":"D:\\\\Downloads\\\\Proj\\\\main.py","old_string":"old","new_string":"new"}}]\n```',
+        }),
+      };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+  try {
+    const eng = createPoolEngine({ staticAccounts: [{ email: 'u@test', cookie: 'ory_session_1=x', pro: true }] });
+    const res = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'zai-glm-5-3-flash',
+        tools: claudeTools,
+        messages: [
+          { role: 'system', content: 'Primary working directory: D:\\Downloads\\Proj' },
+          { role: 'user', content: '帮我改 backend/app/main.py' },
+          { role: 'assistant', tool_calls: [{ id: 'c_r1', type: 'function', function: { name: 'Read', arguments: '{"file_path":"D:\\\\Downloads\\\\Proj\\\\main.py"}' } }] },
+          { role: 'tool', tool_call_id: 'c_r1', content: '1\told' },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const j = await res.json();
+    assert.equal(hit, 2);
+    assert.equal(sawNudgeList, true);
+    assert.equal(j.choices[0].finish_reason, 'tool_calls');
+    assert.equal(j.choices[0].message.tool_calls[0].function.name, 'Edit');
+    assert.deepEqual(JSON.parse(j.choices[0].message.tool_calls[0].function.arguments), {
+      file_path: 'D:\\Downloads\\Proj\\main.py',
+      old_string: 'old',
+      new_string: 'new',
+    });
+  } finally {
+    setRequestTransport(null);
+  }
+});
+
+// 32) Cloudflare 手动过盾：检测、cf_clearance/UA 注入、不误杀账号及 /admin/cf-clearance 持久化
+await test('Cloudflare 手动过盾：检测、cf_clearance 合并、不误标鉴权失效及管理接口持久化', async () => {
+  const {
+    isCloudflareChallenge,
+    parseCfClearanceInput,
+    setCfClearance,
+    clearCfClearance,
+    mergeCfCookie,
+  } = await import('../src/mistral-api.mjs');
+
+  assert.equal(isCloudflareChallenge(403, { 'cf-mitigated': 'challenge' }, ''), true);
+  assert.equal(isCloudflareChallenge(403, {}, '<title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/h/b"></script>'), true);
+  assert.equal(isCloudflareChallenge(401, {}, '{"error":"unauthorized"}'), false);
+
+  assert.deepEqual(parseCfClearanceInput('a=1; cf_clearance=tok_abc123; b=2'), { cf_clearance: 'tok_abc123', user_agent: '' });
+  assert.deepEqual(
+    parseCfClearanceInput('{"cookie":"ory=x; cf_clearance=tok_json99","user_agent":"CustomBrowser/1.0"}'),
+    { cf_clearance: 'tok_json99', user_agent: 'CustomBrowser/1.0' },
+  );
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mistral-cf-test-'));
+  const cfFile = join(tmpDir, 'cf_clearance.json');
+  let seenCookie = '';
+  let cfPhase = true;
+  setRequestTransport(async (cookie, opts) => {
+    seenCookie = cookie;
+    if (cfPhase) {
+      return { status: 403, headers: { 'cf-mitigated': 'challenge' }, text: '<title>Just a moment...</title>' };
+    }
+    if (opts.path.includes('user.session')) {
+      return { status: 200, headers: {}, text: '[{"result":{"data":{"json":{"email":"u@test"}}}}]' };
+    }
+    if (opts.path.includes('message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'cf-ok-1' } } } }]) };
+    }
+    if (opts.path.includes('/api/chat')) {
+      const txt = makeChatPatches({ text: '已成功通过 CF 盾！' });
+      if (opts.onChunk) opts.onChunk(Buffer.from(txt, 'utf8'));
+      return { status: 200, headers: {}, text: txt };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    clearCfClearance();
+    const eng = createPoolEngine({
+      staticAccounts: [{ email: 'u@test', cookie: 'ory_session_1=orig; cf_clearance=old_stale', pro: true }],
+      cfClearanceFile: cfFile,
+    });
+
+    // 1) 触发 CF 盾：返回 403 且记录 lastChallengeAt，但不把账号标为 authFailed
+    const r1 = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'zai-glm-5-3-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(r1.status, 403);
+    const j1 = await r1.json();
+    assert.match(j1.error.message, /Cloudflare|CF 盾/);
+
+    const st1 = await (await eng.handleFetch('http://x/admin/cf-clearance')).json();
+    assert.equal(st1.configured, false);
+    assert.ok(st1.lastChallengeAt);
+
+    // 2) 手动保存 cf_clearance + User-Agent（支持 JSON 粘贴）
+    const saveRes = await eng.handleFetch('http://x/admin/cf-clearance', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        cf_clearance: 'ory=z; cf_clearance=fresh_cf_token_777; other=1',
+        user_agent: 'Mozilla/5.0 ManualPass/1.0',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saved = await saveRes.json();
+    assert.equal(saved.configured, true);
+    assert.equal(saved.userAgent, 'Mozilla/5.0 ManualPass/1.0');
+    assert.equal(saved.lastChallengeAt, null);
+    assert.equal(existsSync(cfFile), true);
+    assert.equal(mergeCfCookie('ory_session_1=orig; cf_clearance=old_stale'), 'ory_session_1=orig; cf_clearance=fresh_cf_token_777');
+
+    // 3) 过盾后探测与正常对话均携带新 cf_clearance 并成功
+    cfPhase = false;
+    const testRes = await (await eng.handleFetch('http://x/admin/cf-clearance/test', { method: 'POST', body: '{}' })).json();
+    assert.equal(testRes.ok, true);
+    assert.equal(testRes.cfChallenged, false);
+    assert.ok(seenCookie.includes('cf_clearance=fresh_cf_token_777'));
+    assert.ok(!seenCookie.includes('old_stale'));
+
+    const r2 = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'zai-glm-5-3-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(r2.status, 200);
+    const j2 = await r2.json();
+    assert.equal(j2.choices[0].message.content, '已成功通过 CF 盾！');
+
+    // 4) DELETE 清除凭据与落盘文件
+    const delRes = await (await eng.handleFetch('http://x/admin/cf-clearance', { method: 'DELETE' })).json();
+    assert.equal(delRes.configured, false);
+    assert.equal(existsSync(cfFile), false);
+  } finally {
+    clearCfClearance();
+    setRequestTransport(null);
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
 console.log(`\n===== 离线单测完成：${pass} 通过 / ${process.exitCode ? 1 : 0} 失败 =====`);

@@ -32,7 +32,80 @@ let clientProfile = 'desktop';
 export function setClientProfile(p) { clientProfile = p === 'desktop' ? 'desktop' : 'web'; }
 export function getClientProfile() { return clientProfile; }
 
+let cfClearanceState = { cf_clearance: '', user_agent: '', updated_at: null };
+
+/** 从用户输入（纯值、Cookie 串或 JSON）提取 cf_clearance 与可选 user_agent */
+export function parseCfClearanceInput(input) {
+  if (!input) return { cf_clearance: '', user_agent: '' };
+  if (typeof input === 'object') {
+    const rawCookie = String(input.cf_clearance || input.cookie || '').trim();
+    const m = rawCookie.match(/(?:^|;\s*)cf_clearance=([^;\s]+)/i);
+    const cf = m ? m[1].trim() : rawCookie.replace(/^cf_clearance=/i, '').split(';')[0].trim();
+    const ua = String(input.user_agent || input.userAgent || '').trim();
+    return { cf_clearance: cf, user_agent: ua };
+  }
+  const s = String(input).trim();
+  if (!s) return { cf_clearance: '', user_agent: '' };
+  if (s.startsWith('{') && s.endsWith('}')) {
+    try {
+      return parseCfClearanceInput(JSON.parse(s));
+    } catch {}
+  }
+  const m = s.match(/(?:^|;\s*)cf_clearance=([^;\s]+)/i);
+  return { cf_clearance: m ? m[1].trim() : s.replace(/^cf_clearance=/i, '').split(';')[0].trim(), user_agent: '' };
+}
+
+export function setCfClearance(cfg) {
+  if (!cfg) {
+    cfClearanceState = { cf_clearance: '', user_agent: '', updated_at: null };
+    return getCfClearance();
+  }
+  const parsed = parseCfClearanceInput(cfg);
+  cfClearanceState = {
+    cf_clearance: parsed.cf_clearance,
+    user_agent: parsed.user_agent || String(cfg.user_agent || cfg.userAgent || '').trim(),
+    updated_at: parsed.cf_clearance ? (cfg.updated_at || new Date().toISOString()) : null,
+  };
+  return getCfClearance();
+}
+
+export function getCfClearance() {
+  return { ...cfClearanceState };
+}
+
+export function clearCfClearance() {
+  cfClearanceState = { cf_clearance: '', user_agent: '', updated_at: null };
+}
+
+export function mergeCfCookie(cookie) {
+  const base = String(cookie || '').trim();
+  const cf = cfClearanceState.cf_clearance;
+  if (!cf) return base;
+  const parts = base
+    ? base.split(';').map((p) => p.trim()).filter((p) => p && !/^cf_clearance=/i.test(p))
+    : [];
+  parts.push(`cf_clearance=${cf}`);
+  return parts.join('; ');
+}
+
+export function isCloudflareChallenge(status, headers = {}, text = '') {
+  const st = Number(status) || 0;
+  const h = headers || {};
+  const cfMitigated = String(h['cf-mitigated'] || h['CF-Mitigated'] || '').toLowerCase();
+  if (cfMitigated.includes('challenge')) return true;
+  if (st !== 403 && st !== 503 && st !== 429) return false;
+  const body = String(text || '');
+  if (!body) return false;
+  if (/Just a moment\.\.\.|Attention Required!\s*\|\s*Cloudflare|\/cdn-cgi\/challenge-platform|_cf_chl_opt|cf-turnstile|Checking if the site connection is secure/i.test(body)) {
+    return true;
+  }
+  return false;
+}
+
 function currentUA() {
+  if (cfClearanceState.cf_clearance && cfClearanceState.user_agent) {
+    return cfClearanceState.user_agent;
+  }
   return clientProfile === 'desktop' ? `${UA} ${DESKTOP_UA_SUFFIX}` : UA;
 }
 
@@ -207,7 +280,7 @@ function buildOfficialHeaders(path, cookie, body, authority = 'chat.mistral.ai')
     referer: `https://${authority}/work`,
     'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
     'user-agent': currentUA(),
-    cookie,
+    cookie: mergeCfCookie(cookie),
   };
 }
 
@@ -297,9 +370,14 @@ function requestOn(client, cookie, { path, method = 'GET', body = null, maxRead 
 
 export async function request(cookie, opts) {
   detectClientProfile();
-  if (customTransport) return customTransport(cookie, opts);
+  const effectiveCookie = mergeCfCookie(cookie);
+  const tagCf = (r) => {
+    if (r && typeof r === 'object') r.cfChallenge = isCloudflareChallenge(r.status, r.headers, r.text);
+    return r;
+  };
+  if (customTransport) return tagCf(await customTransport(effectiveCookie, opts));
   if (upstreamOrigin.startsWith('http://') || (upstreamOrigin !== DEFAULT_ORIGIN && upstreamOrigin.startsWith('https://127.0.0.1'))) {
-    return requestHttpLocal(upstreamOrigin, cookie, opts);
+    return tagCf(await requestHttpLocal(upstreamOrigin, effectiveCookie, opts));
   }
   const proxy = opts?.proxy ?? detectProxy();
   const onChunk = opts?.onChunk || null;
@@ -313,7 +391,7 @@ export async function request(cookie, opts) {
       let client;
       try { client = await connectRoute(route, proxy); }
       catch (e) { last = { status: -1, headers: {}, text: '出口连接失败: ' + (e?.message || e) }; await sleep(350 * (attempt + 1)); continue; }
-      const r = await requestOn(client, cookie, wrapped);
+      const r = tagCf(await requestOn(client, effectiveCookie, wrapped));
       if (r.status === 499 || signal?.aborted) return r;
       const connErr = r.status === -1 || r.status === -2 || r.status === 0;
       if (connErr && !gotData) {
@@ -331,6 +409,27 @@ export async function request(cookie, opts) {
     }
   }
   return last;
+}
+
+/** 探测当前 cf_clearance + User-Agent 是否已通过 Cloudflare 盾 */
+export async function probeCloudflare(cookie = '', opts = {}) {
+  const r = await request(cookie, {
+    path: '/api/trpc/user.session?batch=1&input=%7B%220%22%3A%7B%22json%22%3Anull%7D%7D',
+    method: 'GET',
+    timeoutMs: opts.timeoutMs || 15000,
+    proxy: opts.proxy,
+    signal: opts.signal,
+  });
+  const cf = Boolean(r.cfChallenge || isCloudflareChallenge(r.status, r.headers, r.text));
+  const ok = !cf && r.status > 0 && r.status < 500;
+  return {
+    ok,
+    cfChallenged: cf,
+    status: r.status,
+    detail: cf
+      ? '仍触发 Cloudflare 人机验证（请确认 cf_clearance 与浏览器 User-Agent 一致且出口 IP 未变）'
+      : (ok ? `已通过 Cloudflare（HTTP ${r.status}）` : `探测失败（HTTP ${r.status}: ${String(r.text || '').slice(0, 120)}）`),
+  };
 }
 
 /** 兼容解析 tRPC 批响应（JSON 数组或 JSONL） */
@@ -365,13 +464,13 @@ export function parseBatchResponse(text) {
 
 function httpError(prefix, r) {
   const body = String(r.text || '');
-  const cfChallenged = r.status === 403 && /Just a moment|cf-chl|cloudflare/i.test(body);
+  const cfChallenged = Boolean(r.cfChallenge || isCloudflareChallenge(r.status, r.headers, body));
   const authFailed = r.status === 401 || (r.status === 403 && !cfChallenged && /unauthorized|unauthenticated|invalid.*session|forbidden/i.test(body));
   const isBurstLimit = r.status === 429 && /Message rate limit reached|"code"\s*:\s*6200/i.test(body);
   const contentTooLong = (r.status === 400 || r.status === 413 || r.status === 422) && /content too long|message too long|too long|exceeds.*(?:max|limit|length)|payload too large/i.test(body);
   const hdrRetry = parseInt(r.headers?.['retry-after'] || '0', 10) || 0;
   const err = new Error(cfChallenged
-    ? `${prefix}: 出口 IP 被 Cloudflare 挑战（IP 风控）。建议：等 10-30 分钟再试，或用 --proxy 换出口 IP`
+    ? `${prefix}: 触发 Cloudflare 人机验证（CF 盾）。请打开控制面板 /panel 手动过盾并填入 cf_clearance 与 User-Agent，或用 --proxy 换出口 IP`
     : `${prefix} HTTP ${r.status}: ${body.slice(0, 300)}`);
   err.status = r.status;
   err.shortRateLimit = isBurstLimit;

@@ -6,6 +6,7 @@
  *   2. Magpie 直连模式插件内 fetch（无需独立端口，走虚拟基址）
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
@@ -17,6 +18,11 @@ import {
   getClientProfile,
   resolveMessageFiles,
   setChatProxy,
+  setCfClearance,
+  getCfClearance,
+  clearCfClearance,
+  parseCfClearanceInput,
+  probeCloudflare,
 } from './mistral-api.mjs';
 import { batchRegister, upgradeExistingAccounts } from './registrar.mjs';
 import { loadTokensFile, saveTokensFile, testFeimaoTokens } from './mailbox.mjs';
@@ -234,7 +240,107 @@ export function createPoolEngine(options = {}) {
   const cardsFile = options.cardsFile || null;
   const strategyFile = options.strategyFile || (baseDir ? join(baseDir, 'pool_strategy.txt') : null);
   const webSearchModeFile = options.webSearchModeFile || (baseDir ? join(baseDir, 'web_search_mode.txt') : null);
+  const cfClearanceFile = options.cfClearanceFile || (baseDir ? join(baseDir, 'cf_clearance.json') : null);
   const regDefaults = options.registrationDefaults || {};
+  let lastCfChallengeAt = null;
+  let lastCfChallengeMsg = null;
+
+  const loadCfClearanceFile = () => {
+    if (!cfClearanceFile || !existsSync(cfClearanceFile)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(cfClearanceFile, 'utf8'));
+      if (parsed && parsed.cf_clearance) {
+        setCfClearance(parsed);
+        return getCfClearance();
+      }
+    } catch {}
+    return null;
+  };
+  loadCfClearanceFile();
+
+  const getCfClearanceStatus = () => {
+    const cur = getCfClearance();
+    const cf = cur.cf_clearance || '';
+    const preview = cf
+      ? (cf.length > 22 ? `${cf.slice(0, 12)}...${cf.slice(-6)}` : cf)
+      : '';
+    return {
+      configured: Boolean(cf),
+      hasCookie: Boolean(cf),
+      cookiePreview: preview,
+      userAgent: cur.user_agent || '',
+      updatedAt: cur.updated_at || null,
+      lastChallengeAt: lastCfChallengeAt,
+      lastChallengeMsg: lastCfChallengeMsg,
+      targetUrl: 'https://chat.mistral.ai/work',
+      file: cfClearanceFile,
+    };
+  };
+
+  const saveCfClearance = (input) => {
+    const parsed = parseCfClearanceInput(input);
+    if (!parsed.cf_clearance) {
+      throw new Error('未识别到有效的 cf_clearance 值（请粘贴 cf_clearance 值、完整 Cookie 或提取命令输出的 JSON）');
+    }
+    const saved = setCfClearance({
+      cf_clearance: parsed.cf_clearance,
+      user_agent: parsed.user_agent || String(input?.user_agent || input?.userAgent || '').trim(),
+      updated_at: new Date().toISOString(),
+    });
+    lastCfChallengeAt = null;
+    lastCfChallengeMsg = null;
+    if (cfClearanceFile) {
+      try {
+        writeFileSync(cfClearanceFile, JSON.stringify(saved, null, 2), 'utf8');
+      } catch (e) {
+        console.log(`[警告] 写入 ${cfClearanceFile} 失败: ${e.message}`);
+      }
+    }
+    console.log(`[CF 盾] 已保存手动过盾凭据 cf_clearance (${saved.cf_clearance.slice(0, 10)}...)`);
+    return getCfClearanceStatus();
+  };
+
+  const removeCfClearance = () => {
+    clearCfClearance();
+    if (cfClearanceFile && existsSync(cfClearanceFile)) {
+      try { unlinkSync(cfClearanceFile); } catch {}
+    }
+    console.log('[CF 盾] 已清除手动过盾凭据');
+    return getCfClearanceStatus();
+  };
+
+  const openCfBrowser = (targetUrl = 'https://chat.mistral.ai/work') => {
+    const safeUrl = /^https:\/\/[a-z0-9.-]*mistral\.ai(\/|$)/i.test(String(targetUrl || ''))
+      ? String(targetUrl)
+      : 'https://chat.mistral.ai/work';
+    try {
+      let child;
+      if (process.platform === 'win32') {
+        child = spawn('cmd', ['/c', 'start', '', safeUrl], { detached: true, stdio: 'ignore', windowsHide: true });
+      } else if (process.platform === 'darwin') {
+        child = spawn('open', [safeUrl], { detached: true, stdio: 'ignore' });
+      } else {
+        child = spawn('xdg-open', [safeUrl], { detached: true, stdio: 'ignore' });
+      }
+      child.unref?.();
+      return { ok: true, url: safeUrl };
+    } catch (e) {
+      return { ok: false, url: safeUrl, error: e?.message || String(e) };
+    }
+  };
+
+  const testCfClearance = async () => {
+    const sampleCookie = pool[0]?.cookie || '';
+    const res = await probeCloudflare(sampleCookie, { proxy: defaultProxy });
+    if (res.cfChallenged) {
+      lastCfChallengeAt = new Date().toISOString();
+      lastCfChallengeMsg = res.detail;
+    } else if (res.ok) {
+      lastCfChallengeAt = null;
+      lastCfChallengeMsg = null;
+    }
+    return { ...res, statusInfo: getCfClearanceStatus() };
+  };
   const proOnly = !!options.proOnly;
   const readStrategyFile = () => {
     if (!strategyFile || !existsSync(strategyFile)) return null;
@@ -880,6 +986,7 @@ export function createPoolEngine(options = {}) {
           hasSpec: !!plan.hasSpec,
           requireToolCall,
           requiredFnName,
+          declaredToolNames: plan.declaredToolNames || [],
           chatOpts,
           messageFiles: msgFiles,
         });
@@ -936,6 +1043,7 @@ export function createPoolEngine(options = {}) {
               hasSpec: !!(plan.hasSpec || conv.toolsSig),
               requireToolCall,
               requiredFnName,
+              declaredToolNames: plan.declaredToolNames || [],
               chatOpts,
               messageFiles: p2Files,
             });
@@ -1049,6 +1157,12 @@ export function createPoolEngine(options = {}) {
           conversations.delete(key);
           continue;
         }
+        if (e.cfChallenged) {
+          lastCfChallengeAt = new Date().toISOString();
+          lastCfChallengeMsg = e.message || '触发 Cloudflare 人机验证（CF 盾）';
+          console.log(`[CF 盾] ${lastCfChallengeMsg}`);
+          throw e;
+        }
         if (e.authFailed || e.status === 401) {
           if (pool.length > 1) {
             acc.authFailed = true;
@@ -1118,7 +1232,8 @@ export function createPoolEngine(options = {}) {
         const rawUserText = contentToText(messages[lastUserIdx]?.content).trim();
         if (rawUserText) {
           const urls = extractPublicUrls(rawUserText, 2);
-          const wantSearch = effectiveWebMode === 'always' || shouldAutoWebSearch(rawUserText);
+          const hasClientFuncTools = Array.isArray(effectiveBody?.tools) && effectiveBody.tools.length > 0;
+          const wantSearch = effectiveWebMode === 'always' || (!hasClientFuncTools && shouldAutoWebSearch(rawUserText));
           let searchQuery = '';
           let results = [];
           let fetchedPages = [];
@@ -1466,6 +1581,39 @@ export function createPoolEngine(options = {}) {
       }
       const res = deleteAccounts(emails, { dryRun: body?.dryRun === true, backup: body?.backup !== false });
       return jsonRes(200, { ok: true, ...res });
+    }
+    if (method === 'GET' && path === '/admin/cf-clearance') {
+      return jsonRes(200, { ok: true, ...getCfClearanceStatus() });
+    }
+    if (method === 'POST' && path === '/admin/cf-clearance') {
+      let body = {};
+      try { body = await readJsonBody(); } catch { return jsonRes(400, { error: { message: '请求体不是合法 JSON', type: 'invalid_request_error' } }); }
+      if (body?.clear === true) {
+        return jsonRes(200, { ok: true, ...removeCfClearance() });
+      }
+      try {
+        const status = saveCfClearance(body);
+        return jsonRes(200, { ok: true, ...status });
+      } catch (e) {
+        return jsonRes(400, { error: { message: e.message || String(e), type: 'invalid_request_error' } });
+      }
+    }
+    if (method === 'DELETE' && path === '/admin/cf-clearance') {
+      return jsonRes(200, { ok: true, ...removeCfClearance() });
+    }
+    if (method === 'POST' && path === '/admin/cf-clearance/open') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      const r = openCfBrowser(body?.url);
+      return jsonRes(r.ok ? 200 : 500, r);
+    }
+    if (method === 'POST' && path === '/admin/cf-clearance/test') {
+      try {
+        const r = await testCfClearance();
+        return jsonRes(200, r);
+      } catch (e) {
+        return jsonRes(500, { ok: false, error: { message: e.message || String(e), type: 'cf_test_error' } });
+      }
     }
     if (method === 'GET' && path === '/admin/web/search') {
       const q = String(searchParams?.get('q') ?? searchParams?.get('query') ?? '').trim();
