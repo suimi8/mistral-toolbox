@@ -20,6 +20,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import dns from 'node:dns';
 import { createHash, randomUUID } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 
 const DEFAULT_ORIGIN = 'https://chat.mistral.ai';
 const AUTH_ORIGIN = 'https://auth.mistral.ai';
@@ -231,13 +232,14 @@ function requestHttpLocal(origin, cookie, { path, method = 'GET', body = null, m
       method,
       headers,
     }, (res) => {
+      const dec = new StringDecoder('utf8');
       let text = '';
       res.on('data', (c) => {
         if (onChunk) onChunk(c);
-        text += c;
+        text += typeof c === 'string' ? c : dec.write(c);
         if (text.length > maxRead) { try { req.destroy(); } catch {} }
       });
-      res.on('end', () => finish({ status: res.statusCode || 0, headers: res.headers || {}, text }));
+      res.on('end', () => { text += dec.end(); finish({ status: res.statusCode || 0, headers: res.headers || {}, text }); });
       res.on('error', (e) => finish({ status: -1, headers: {}, text: e.message }));
     });
     const onAbort = () => { try { req.destroy(); } catch {} finish({ status: 499, headers: {}, text: 'aborted' }); };
@@ -274,14 +276,18 @@ function requestOn(client, cookie, { path, method = 'GET', body = null, maxRead 
       ':path': path, ':method': method, ':authority': authority, ':scheme': 'https',
       ...buildOfficialHeaders(path, cookie, body, authority),
     });
-    let status = 0, headers = {}, text = '';
+    const dec = new StringDecoder('utf8');
+    let status = 0, headers = {}, text = '', ended = false;
     req.on('response', (h) => { status = h[':status']; headers = h; });
     req.on('data', (c) => {
       if (onChunk) onChunk(c);
-      text += c;
+      text += typeof c === 'string' ? c : dec.write(c);
       if (text.length > maxRead) { try { req.close(); } catch {} }
     });
-    const done = () => finish({ status, headers, text });
+    const done = () => {
+      if (!ended) { ended = true; text += dec.end(); }
+      finish({ status, headers, text });
+    };
     req.on('end', done);
     req.on('close', done);
     req.on('error', (e) => finish({ status: -1, headers: {}, text: e.message }));
@@ -443,11 +449,20 @@ export async function sendChat(cookie, {
     supportedTaskCallbacks: [],
     ...(modelConfig ? { modelConfig } : {}),
   };
+  const dec = new StringDecoder('utf8');
   let acc = '';
   let sawChunk = false;
   const feedLine = (line) => {
     const ev = parseStreamLine(line);
     if (ev && onDelta) onDelta(ev);
+  };
+  const drainLines = () => {
+    let idx;
+    while ((idx = acc.indexOf('\n')) >= 0) {
+      const line = acc.slice(0, idx);
+      acc = acc.slice(idx + 1);
+      feedLine(line);
+    }
   };
   const r = await request(cookie, {
     path: '/api/chat',
@@ -457,15 +472,15 @@ export async function sendChat(cookie, {
     proxy,
     onChunk: (c) => {
       sawChunk = true;
-      acc += c.toString('utf8');
-      let idx;
-      while ((idx = acc.indexOf('\n')) >= 0) {
-        const line = acc.slice(0, idx);
-        acc = acc.slice(idx + 1);
-        feedLine(line);
-      }
+      acc += typeof c === 'string' ? c : dec.write(c);
+      drainLines();
     },
   });
+  const tail = dec.end();
+  if (tail) {
+    acc += tail;
+    drainLines();
+  }
   if (acc.trim()) feedLine(acc.trim());
   if (!sawChunk && r.status === 200 && r.text && onDelta) {
     for (const line of String(r.text).split(/\r?\n/)) {

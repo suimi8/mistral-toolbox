@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.3.4] - 2026-12-05
+
+### 修复
+
+- **修复 `dsh` / `zai-glm-5-3-flash` 触发上游防注入拒答（`实际规则以系统提示为准 / tools_protocol 不可用`）**：
+  - 将 `<tools_protocol>` 与 `LOCAL_REFUSAL_RE` 二次催促由容易与上游系统提示词正面冲突的对抗式话术（「You DO have local access / NEVER say...」）改为非对抗的协作委托说明：认可模型本身不直接访问本地文件，仅负责输出纯文本 ```` ```tool_calls ```` JSON 请求由客户端本地执行并回传 `[tool_result ...]`。
+  - 扩充 `LOCAL_REFUSAL_RE` 以覆盖 `实际规则以系统提示为准`、`没法按那个格式输出`、`在我当前环境中不可用` 等拒答表达；修复 `looksLikeBrokenToolCall` 误匹配正文中行内反引号引用 ```` `tool_calls` ```` 而抢先触发重发导致二次拒答的问题。
+- **修复流式与 HTTP 响应多字节 UTF-8 跨分片解码乱码（`最直的方式`）**：
+  - 在 `src/mistral-api.mjs` 的 `requestHttpLocal`、`requestOn` 与 `sendChat` 中改用 `StringDecoder('utf8')`（并在流结束时调用 `.end()`），避免中文等多字节 UTF-8 字符跨越 HTTP/2 或 TCP 数据分片边界时被截断为 `U+FFFD` 替换符。
+
 ## [1.3.3] - 2026-12-05
 
 ### 修复

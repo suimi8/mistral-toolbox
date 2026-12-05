@@ -2,7 +2,7 @@
 
 面向 Mistral Le Chat（chat.mistral.ai）的本地自动化工具集：**批量注册、卡池管理、账号库、用量看板与 OpenAI 兼容反代**，全部功能集中在一个本地 Web GUI 里。
 
-当前版本 **v1.3.3** · 见 [更新日志](CHANGELOG.md) · **新增完整 Magpie Provider 插件：[magpie-plugin/](magpie-plugin/README.md)**（可直接下载 [GitHub Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 中的插件成品包）
+当前版本 **v1.3.4** · 见 [更新日志](CHANGELOG.md) · **新增完整 Magpie Provider 插件：[magpie-plugin/](magpie-plugin/README.md)**（可直接下载 [GitHub Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 中的插件成品包）
 
 > ⚠️ 仅供学习研究：本项目涉及批量注册、绑卡探测与优惠码兑换，可能违反 Mistral / Stripe 的服务条款；请自行评估风险，后果自负。仓库不含任何真实账号、卡号或会话数据。
 

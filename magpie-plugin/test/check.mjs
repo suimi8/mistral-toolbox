@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import pluginEntry, { MistralPoolPlugin, _internal } from '../index.mjs';
-import { clearUploadCache, setRequestTransport, setUpstreamOrigin } from '../src/mistral-api.mjs';
+import { clearUploadCache, foldStream, sendChat, setRequestTransport, setUpstreamOrigin } from '../src/mistral-api.mjs';
 import { createPoolEngine } from '../src/pool-engine.mjs';
 import {
   adaptNativeArgs,
@@ -1621,7 +1621,8 @@ await test('拦截 web 端「无法访问本地文件系统 / 请切换 Vibe 桌
     { type: 'function', function: { name: 'exec_command', description: 'run', parameters: { type: 'object', properties: { cmd: { type: 'string' } } } } },
   ];
   let chatSeq = 0;
-  let sawNudge = false;
+  let nudgeCount = 0;
+  let refusalMode = 'vibe';
   setRequestTransport(async (_cookie, opts) => {
     if (opts.path.startsWith('/api/trpc/message.newChat')) {
       return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-refusal-${chatSeq}` } } } }]) };
@@ -1629,14 +1630,17 @@ await test('拦截 web 端「无法访问本地文件系统 / 请切换 Vibe 桌
     if (opts.path === '/api/chat') {
       chatSeq++;
       const b = JSON.parse(opts.body);
-      if (String(b.messageInput || '').includes('Do NOT say you cannot access local files')) {
-        sawNudge = true;
+      if (String(b.messageInput || '').includes('you do not directly access local files')) {
+        nudgeCount++;
         return { status: 200, headers: {}, text: makeChatPatches({ text: '```tool_calls\n[{"name":"exec_command","arguments":{"cmd":"dir"}}]\n```' }) };
       }
+      const refusalText = refusalMode === 'dsh'
+        ? '我没法按那个格式输出本地工具调用。实际规则以系统提示为准：你现在从网页端访问，我无法读写你电脑上的文件或执行本地命令，tools_protocol 里列的那些函数在我当前环境中不可用。'
+        : '需要我直接在你电脑上排查的话，请从 Vibe 桌面端发起对话（当前网页端我无法访问你的文件系统）。';
       return {
         status: 200,
         headers: {},
-        text: makeChatPatches({ text: '需要我直接在你电脑上排查的话，请从 Vibe 桌面端发起对话（当前网页端我无法访问你的文件系统）。' }),
+        text: makeChatPatches({ text: refusalText }),
       };
     }
     return { status: 404, headers: {}, text: '' };
@@ -1660,10 +1664,27 @@ await test('拦截 web 端「无法访问本地文件系统 / 请切换 Vibe 桌
     assert.equal(res.status, 200);
     const j = await res.json();
     assert.equal(chatSeq, 2);
-    assert.equal(sawNudge, true);
+    assert.equal(nudgeCount, 1);
     assert.equal(j.choices[0].finish_reason, 'tool_calls');
     assert.equal(j.choices[0].message.tool_calls[0].function.name, 'exec_command');
     assert.deepEqual(JSON.parse(j.choices[0].message.tool_calls[0].function.arguments), { cmd: 'dir' });
+
+    // dsh / GLM-5.3 反注入拒答文案也应被识别并通过协作式提示恢复为 tool_calls
+    refusalMode = 'dsh';
+    const res2 = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'zai-glm-5-3-flash',
+        tools: codexTools,
+        messages: [{ role: 'user', content: '基于现有的成果 帮我继续完成反代！' }],
+      }),
+    });
+    assert.equal(res2.status, 200);
+    const j2 = await res2.json();
+    assert.equal(nudgeCount, 2);
+    assert.equal(j2.choices[0].finish_reason, 'tool_calls');
+    assert.equal(j2.choices[0].message.tool_calls[0].function.name, 'exec_command');
   } finally {
     setRequestTransport(null);
   }
@@ -1769,6 +1790,50 @@ await test('超长历史自动压缩（保留 <tools_protocol> 与最新轮）�
     assert.equal(failAppendOnce, false);
   } finally {
     setRequestTransport(null);
+  }
+});
+
+// ---------- 23. UTF-8 多字节字符跨 Buffer 分片零乱码解码 ----------
+await test('sendChat 与 HTTP 流跨分片劈裂 UTF-8 中文多字节字符不产生乱码 (U+FFFD)', async () => {
+  const targetText = '最直接的方式';
+  const payload = makeChatPatches({ text: targetText });
+  const rawBuf = Buffer.from(payload, 'utf8');
+  const charBuf = Buffer.from('接', 'utf8');
+  const splitIdx = rawBuf.indexOf(charBuf);
+  assert.ok(splitIdx > 0);
+  // 故意从 3 字节中文字符正中间切断（前 1 字节在 chunk1，后 2 字节在 chunk2）
+  const part1 = rawBuf.subarray(0, splitIdx + 1);
+  const part2 = rawBuf.subarray(splitIdx + 1);
+
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+    res.write(part1);
+    setTimeout(() => {
+      res.write(part2);
+      res.end();
+    }, 15);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+
+  setRequestTransport(null);
+  setUpstreamOrigin(`http://127.0.0.1:${port}`, 'https://auth.mistral.ai');
+  try {
+    const evs = [];
+    const r = await sendChat('ory_session_1=utf8', {
+      chatId: 'chat-utf8-split',
+      messageInput: 'hi',
+      onDelta: (ev) => evs.push(ev),
+    });
+    const folded = foldStream(evs);
+    assert.equal(folded.assistantText, targetText);
+    assert.equal(folded.assistantText.includes('\uFFFD'), false);
+    assert.equal(r.text.includes('最直接'), true);
+    assert.equal(r.text.includes('的方式'), true);
+    assert.equal(r.text.includes('\uFFFD'), false);
+  } finally {
+    setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
+    srv.close();
   }
 });
 
