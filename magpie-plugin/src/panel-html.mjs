@@ -507,14 +507,14 @@ function renderLowBalance() {
     const checked = selectedLowEmails.has(r.email) ? ' checked' : '';
     const emEsc = esc(r.email);
     return '<tr>'
-      + '<td><input type="checkbox" data-email="' + emEsc + '"' + checked + ' onchange="toggleLowEmail(this.getAttribute(\'data-email\'), this.checked)" /></td>'
+      + '<td><input type="checkbox" data-email="' + emEsc + '"' + checked + ' onchange="toggleLowEmail(this.dataset.email, this.checked)" /></td>'
       + '<td>' + (i + 1) + '</td>'
       + '<td>' + emEsc + '</td>'
       + '<td>' + tier + '</td>'
       + '<td>' + esc(rem + ' / ' + init + ' ' + cur) + '</td>'
       + '<td>' + esc(pct) + '</td>'
       + '<td>' + st + '</td>'
-      + '<td><button type="button" class="btn-sm btn-danger" data-email="' + emEsc + '" onclick="deleteOneAccount(this.getAttribute(\'data-email\'))">删除</button></td>'
+      + '<td><button type="button" class="btn-sm btn-danger" data-email="' + emEsc + '" onclick="deleteOneAccount(this.dataset.email)">删除</button></td>'
       + '</tr>';
   }).join('');
 }
@@ -566,7 +566,7 @@ function renderAccounts() {
     const blk = r.blockedFor > 0 ? (r.blockedFor + 's') : '-';
     const ts = r.registeredAt ? String(r.registeredAt).replace('T', ' ').slice(0, 19) : '-';
     const emEsc = esc(r.email);
-    return '<tr><td>' + (i + 1) + '</td><td>' + emEsc + '</td><td>' + tier + '</td><td>' + inP + '</td><td>' + val + '</td><td>' + balHtml + '</td><td>' + blk + '</td><td>' + esc(ts) + '</td><td><button type="button" class="btn-sm btn-danger" data-email="' + emEsc + '" onclick="deleteOneAccount(this.getAttribute(\'data-email\'))">删除</button></td></tr>';
+    return '<tr><td>' + (i + 1) + '</td><td>' + emEsc + '</td><td>' + tier + '</td><td>' + inP + '</td><td>' + val + '</td><td>' + balHtml + '</td><td>' + blk + '</td><td>' + esc(ts) + '</td><td><button type="button" class="btn-sm btn-danger" data-email="' + emEsc + '" onclick="deleteOneAccount(this.dataset.email)">删除</button></td></tr>';
   }).join('');
 }
 
@@ -662,7 +662,7 @@ async function pruneAllLow() {
   const rows = getFilteredLowRows();
   const condDesc = (maxRemaining !== null ? ('剩余 <= ' + maxRemaining) : '')
     + (minUsagePct !== null ? ((maxRemaining !== null ? ' 或 ' : '') + '已用 >= ' + minUsagePct + '%') : '');
-  if (!confirm('确认联网复核余额并删除所有符合条件（' + (condDesc || '低额度') + '，当前列表中 ' + rows.length + ' 个）的账号？\n（删除前会自动生成 accounts.json.before-prune.bak，联网失败账号绝不会误删）')) return;
+  if (!confirm('确认联网复核余额并删除所有符合条件（' + (condDesc || '低额度') + '，当前列表中 ' + rows.length + ' 个）的账号？\\n（删除前会自动生成 accounts.json.before-prune.bak，联网失败账号绝不会误删）')) return;
   const b1 = el('btnDelLowSel');
   const b2 = el('btnPruneLowAll');
   const toast = el('lowStatusToast');
