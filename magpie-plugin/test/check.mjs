@@ -3299,5 +3299,74 @@ await test('Cloudflare 手动过盾：检测、cf_clearance 合并、不误标�
   }
 });
 
+// 34) 一键顺序手动过盾：严格等待当前窗口手动通过后才开启下一个，并自动保存 cf_clearance + UA
+await test('一键顺序手动过盾队列：过了再开启下一个、自动提取保存及跳过/停止控制', async () => {
+  const { clearCfClearance, getCfClearance } = await import('../src/mistral-api.mjs');
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mistral-cf-queue-'));
+  const cfFile = join(tmpDir, 'cf_clearance.json');
+  const launched = [];
+  const resolvers = [];
+  const cleaned = [];
+
+  const mockLauncher = async ({ url, index, signal }) => {
+    launched.push({ index, url });
+    let resolvePass;
+    const p = new Promise((r) => { resolvePass = r; });
+    resolvers[index] = resolvePass;
+    if (signal) signal.addEventListener('abort', () => resolvePass({ aborted: true }), { once: true });
+    return {
+      waitForPass: () => p,
+      cleanup: () => { cleaned.push(index); },
+    };
+  };
+
+  try {
+    clearCfClearance();
+    const eng = createPoolEngine({
+      staticAccounts: [{ email: 'u@test', cookie: 'ory_session_1=x', pro: true }],
+      cfClearanceFile: cfFile,
+      cfManualLauncher: mockLauncher,
+    });
+
+    // 启动 2 个连续手动过盾任务
+    const startRes = await (await eng.handleFetch('http://x/admin/cf-clearance/manual/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ count: 2, targets: ['https://chat.mistral.ai/work', 'https://auth.mistral.ai'] }),
+    })).json();
+    assert.equal(startRes.ok, true);
+    assert.equal(startRes.total, 2);
+
+    // 关键断言：第 1 个未通过前，绝对不会开启第 2 个窗口
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(launched.length, 1);
+    assert.equal(launched[0].index, 0);
+
+    // 模拟用户手动通过第 1 个窗口
+    resolvers[0]({ passed: true, cf_clearance: 'cf_pass_111', user_agent: 'EdgeManual/1.0' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 第 1 个已自动保存并关闭，第 2 个窗口才被开启！
+    assert.equal(getCfClearance().cf_clearance, 'cf_pass_111');
+    assert.equal(getCfClearance().user_agent, 'EdgeManual/1.0');
+    assert.equal(cleaned.includes(0), true);
+    assert.equal(launched.length, 2);
+    assert.equal(launched[1].index, 1);
+
+    // 模拟用户手动通过第 2 个窗口
+    resolvers[1]({ passed: true, cf_clearance: 'cf_pass_222', user_agent: 'EdgeManual/2.0' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const finalSt = await (await eng.handleFetch('http://x/admin/cf-clearance/manual')).json();
+    assert.equal(finalSt.status, 'completed');
+    assert.equal(finalSt.passedCount, 2);
+    assert.equal(getCfClearance().cf_clearance, 'cf_pass_222');
+    assert.equal(existsSync(cfFile), true);
+  } finally {
+    clearCfClearance();
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
 console.log(`\n===== 离线单测完成：${pass} 通过 / ${process.exitCode ? 1 : 0} 失败 =====`);

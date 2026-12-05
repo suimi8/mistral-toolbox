@@ -38,6 +38,7 @@ import {
   summarizeBalances,
 } from './balance.mjs';
 import { renderPanelHtml } from './panel-html.mjs';
+import { createCfManualSessionManager } from './cf-manual.mjs';
 import {
   buildSearchQuery,
   extractPublicUrls,
@@ -341,6 +342,12 @@ export function createPoolEngine(options = {}) {
     }
     return { ...res, statusInfo: getCfClearanceStatus() };
   };
+
+  const cfManualMgr = createCfManualSessionManager({
+    onCaptured: (info) => saveCfClearance(info),
+    defaultProxy: options.proxy || undefined,
+    launcher: options.cfManualLauncher || null,
+  });
   const proOnly = !!options.proOnly;
   const readStrategyFile = () => {
     if (!strategyFile || !existsSync(strategyFile)) return null;
@@ -1614,6 +1621,29 @@ export function createPoolEngine(options = {}) {
       } catch (e) {
         return jsonRes(500, { ok: false, error: { message: e.message || String(e), type: 'cf_test_error' } });
       }
+    }
+    if (method === 'GET' && path === '/admin/cf-clearance/manual') {
+      return jsonRes(200, { ok: true, ...cfManualMgr.getState() });
+    }
+    if (method === 'POST' && path === '/admin/cf-clearance/manual/start') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      try {
+        const st = cfManualMgr.start({
+          count: body?.count,
+          targets: Array.isArray(body?.targets) ? body.targets : undefined,
+          proxy: body?.proxy,
+        });
+        return jsonRes(200, { ok: true, ...st });
+      } catch (e) {
+        return jsonRes(500, { ok: false, error: { message: e.message || String(e), type: 'cf_manual_error' } });
+      }
+    }
+    if (method === 'POST' && path === '/admin/cf-clearance/manual/next') {
+      return jsonRes(200, cfManualMgr.next());
+    }
+    if (method === 'POST' && path === '/admin/cf-clearance/manual/stop') {
+      return jsonRes(200, { ok: true, ...cfManualMgr.stop() });
     }
     if (method === 'GET' && path === '/admin/web/search') {
       const q = String(searchParams?.get('q') ?? searchParams?.get('query') ?? '').trim();

@@ -181,25 +181,38 @@ export function renderPanelHtml() {
       <span id="cfBadge" class="badge badge-warn">未配置</span>
     </h2>
     <div id="cfAlert" class="muted" style="margin-bottom:10px;line-height:1.55">
-      遇到 <b>Cloudflare 403 / 人机验证</b> 时：1）点击「打开 chat.mistral.ai 手动过盾」在浏览器完成验证；2）按 <code>F12</code> 打开控制台，粘贴运行「复制提取命令」（或从 Application → Cookies 复制 <code>cf_clearance</code>）；3）粘贴到下方并保存。
+      遇到 <b>Cloudflare 403 / 人机验证</b> 时，点击 <b>「一键手动过盾」</b> 会自动弹出可见浏览器窗口让你手动完成验证；<b>不自动点击</b>，你过完当前窗口后自动提取保存 <code>cf_clearance</code> 与 <code>User-Agent</code> 并关闭，若设置了多次则<b>过了再自动开启下一个</b>。
     </div>
-    <div class="row">
-      <button type="button" class="btn-primary" onclick="openCfPage()">打开 chat.mistral.ai 手动过盾</button>
-      <button type="button" onclick="copyCfSnippet()">复制浏览器提取命令</button>
-      <button type="button" class="btn-ok" id="btnSaveCf" onclick="saveCfClearance()">保存并生效</button>
+    <div class="row" style="align-items:center">
+      <button type="button" class="btn-primary" id="btnCfManualStart" onclick="startManualCf()">🚀 一键手动过盾</button>
+      <label class="muted" style="display:inline-flex;align-items:center;gap:6px;font-size:12px">
+        连续次数
+        <input id="cfManualCount" type="number" min="1" max="20" value="1" style="width:64px;padding:5px 8px" />
+      </label>
+      <button type="button" id="btnCfManualNext" onclick="nextManualCf()" disabled>跳过 / 开下一个</button>
+      <button type="button" class="btn-danger" id="btnCfManualStop" onclick="stopManualCf()" disabled>停止队列</button>
       <button type="button" id="btnTestCf" onclick="testCfClearance()">测试过盾状态</button>
-      <button type="button" class="btn-danger" onclick="clearCfClearance()">清除</button>
+      <button type="button" onclick="clearCfClearance()">清除凭据</button>
     </div>
-    <div class="row" style="align-items:flex-start">
-      <div class="field" style="flex:2;min-width:260px">
-        <label>cf_clearance（可直接粘贴值、完整 Cookie 串或提取命令输出的 JSON）</label>
-        <input id="cfCookieInput" type="text" placeholder="粘贴 cf_clearance=... 或 {&quot;cookie&quot;:...,&quot;user_agent&quot;:...}" />
+    <div id="cfManualStatus" class="muted" style="font-size:12px;margin:4px 0 8px"></div>
+    <details style="margin-top:6px">
+      <summary class="muted" style="cursor:pointer;font-size:12px">备用：手动粘贴 cf_clearance / User-Agent（无图形桌面或远程时使用）</summary>
+      <div class="row" style="margin-top:8px">
+        <button type="button" class="btn-sm" onclick="openCfPage()">仅打开 chat.mistral.ai</button>
+        <button type="button" class="btn-sm" onclick="copyCfSnippet()">复制浏览器提取命令</button>
+        <button type="button" class="btn-ok btn-sm" id="btnSaveCf" onclick="saveCfClearance()">保存并生效</button>
       </div>
-      <div class="field" style="flex:2;min-width:260px">
-        <label>浏览器 User-Agent（需与过盾浏览器一致，留空则默认当前浏览器 UA）</label>
-        <input id="cfUaInput" type="text" placeholder="Mozilla/5.0 ..." />
+      <div class="row" style="align-items:flex-start">
+        <div class="field" style="flex:2;min-width:260px">
+          <label>cf_clearance（可直接粘贴值、完整 Cookie 串或提取命令输出的 JSON）</label>
+          <input id="cfCookieInput" type="text" placeholder="粘贴 cf_clearance=... 或 {&quot;cookie&quot;:...,&quot;user_agent&quot;:...}" />
+        </div>
+        <div class="field" style="flex:2;min-width:260px">
+          <label>浏览器 User-Agent（需与过盾浏览器一致，留空则默认当前浏览器 UA）</label>
+          <input id="cfUaInput" type="text" placeholder="Mozilla/5.0 ..." />
+        </div>
       </div>
-    </div>
+    </details>
     <div id="cfToast" class="toast"></div>
   </div>
 
@@ -1054,6 +1067,87 @@ async function testCfClearance() {
     toast.style.color = 'var(--err)';
   } finally {
     btn.disabled = false;
+  }
+}
+
+let cfManualTimer = null;
+
+function renderCfManualState(st) {
+  const box = el('cfManualStatus');
+  const btnStart = el('btnCfManualStart');
+  const btnNext = el('btnCfManualNext');
+  const btnStop = el('btnCfManualStop');
+  const running = st && st.status === 'waiting';
+  btnStart.disabled = running;
+  btnNext.disabled = !running;
+  btnStop.disabled = !running;
+  if (!st || st.status === 'idle') {
+    box.textContent = '';
+    return;
+  }
+  const lastLog = (st.logs && st.logs.length) ? st.logs[st.logs.length - 1] : '';
+  if (running) {
+    box.innerHTML = '<strong style="color:var(--accent)">正在等待手动过盾（第 ' + (st.currentIndex + 1) + '/' + st.total + ' 个，已通过 ' + st.passedCount + ' 个）：</strong>' + esc(lastLog);
+  } else if (st.status === 'completed') {
+    box.innerHTML = '<strong style="color:var(--ok)">✅ 队列已完成（通过 ' + st.passedCount + '/' + st.total + '）：</strong>' + esc(lastLog);
+  } else {
+    box.textContent = lastLog || ('状态: ' + st.status);
+  }
+}
+
+function beginCfManualPoll() {
+  if (cfManualTimer) clearInterval(cfManualTimer);
+  cfManualTimer = setInterval(async () => {
+    try {
+      const st = await api('/admin/cf-clearance/manual');
+      renderCfManualState(st);
+      if (st.status !== 'waiting') {
+        clearInterval(cfManualTimer);
+        cfManualTimer = null;
+        await refreshCfStatus();
+      }
+    } catch {}
+  }, 1500);
+}
+
+async function startManualCf() {
+  const count = Math.min(20, Math.max(1, parseInt(el('cfManualCount').value || '1', 10) || 1));
+  const toast = el('cfToast');
+  toast.textContent = '正在启动可见浏览器窗口，请手动完成 Cloudflare 验证...';
+  toast.style.color = 'var(--muted)';
+  try {
+    const st = await api('/admin/cf-clearance/manual/start', {
+      method: 'POST',
+      body: JSON.stringify({ count }),
+    });
+    renderCfManualState(st);
+    toast.textContent = '已启动（共 ' + st.total + ' 个），请在新打开的浏览器窗口中手动过盾，通过后将自动保存并开启下一个';
+    toast.style.color = 'var(--ok)';
+    beginCfManualPoll();
+  } catch (e) {
+    toast.textContent = '启动失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  }
+}
+
+async function nextManualCf() {
+  try {
+    const r = await api('/admin/cf-clearance/manual/next', { method: 'POST', body: '{}' });
+    if (r.state) renderCfManualState(r.state);
+  } catch (e) {
+    el('cfToast').textContent = '跳过失败: ' + e.message;
+  }
+}
+
+async function stopManualCf() {
+  try {
+    const st = await api('/admin/cf-clearance/manual/stop', { method: 'POST', body: '{}' });
+    renderCfManualState(st);
+    if (cfManualTimer) { clearInterval(cfManualTimer); cfManualTimer = null; }
+    el('cfToast').textContent = '已停止手动过盾队列';
+    el('cfToast').style.color = 'var(--muted)';
+  } catch (e) {
+    el('cfToast').textContent = '停止失败: ' + e.message;
   }
 }
 
