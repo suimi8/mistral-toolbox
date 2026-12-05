@@ -1629,9 +1629,15 @@ export function createPoolEngine(options = {}) {
       let body = {};
       try { body = await readJsonBody(); } catch {}
       try {
+        const count = Math.min(20, Math.max(1, Math.floor(Number(body?.count) || 1)));
+        const reqEmails = Array.isArray(body?.emails) ? body.emails : [];
+        const pickedAccounts = reqEmails.length
+          ? reqEmails.map((em) => pool.find((a) => a.email === em)).filter(Boolean)
+          : pool.slice(0, count).map((a) => ({ email: a.email, cookie: a.cookie }));
         const st = cfManualMgr.start({
-          count: body?.count,
+          count,
           targets: Array.isArray(body?.targets) ? body.targets : undefined,
+          accounts: pickedAccounts,
           proxy: body?.proxy,
         });
         return jsonRes(200, { ok: true, ...st });

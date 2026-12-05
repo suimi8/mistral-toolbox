@@ -93,6 +93,62 @@ function cdpSend(wsUrl, method, params = {}, timeoutMs = 5000) {
   });
 }
 
+/** 将 Cookie 字符串解析为 CDP CookieParam 数组 */
+function parseCookieHeaderToCdp(cookieStr, domain = '.mistral.ai') {
+  const out = [];
+  for (const part of String(cookieStr || '').split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    if (!name || !value || /^cf_clearance$/i.test(name)) continue;
+    out.push({
+      name,
+      value,
+      domain,
+      path: '/',
+      secure: true,
+      httpOnly: /^ory_session/i.test(name),
+    });
+  }
+  return out;
+}
+
+/** 等待 CDP 就绪，注入账号 Cookie 并导航到目标页 */
+async function injectCookiesAndNavigate(port, cookieStr, targetUrl, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  let version = null;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
+      if (r.ok) { version = await r.json(); break; }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!version?.webSocketDebuggerUrl) return false;
+
+  const cookies = parseCookieHeaderToCdp(cookieStr, '.mistral.ai');
+  if (cookies.length) {
+    try {
+      await cdpSend(version.webSocketDebuggerUrl, 'Storage.setCookies', { cookies }, 4000);
+    } catch {}
+  }
+
+  try {
+    const listRes = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2500) });
+    const pages = listRes.ok ? await listRes.json() : [];
+    const pageWs = pages.find((p) => p?.type === 'page' && p?.webSocketDebuggerUrl)?.webSocketDebuggerUrl;
+    if (pageWs) {
+      if (cookies.length) {
+        try { await cdpSend(pageWs, 'Network.setCookies', { cookies }, 4000); } catch {}
+      }
+      await cdpSend(pageWs, 'Page.navigate', { url: targetUrl }, 5000);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 /** 被动读取浏览器当前是否已获得 mistral.ai 的 cf_clearance Cookie 及 User-Agent */
 async function pollBrowserForCfClearance(port) {
   let version = null;
@@ -165,13 +221,14 @@ export function createCfManualSessionManager({ onCaptured = null, defaultProxy =
     if (state.logs.length > 60) state.logs.splice(0, state.logs.length - 60);
   };
 
-  const defaultLauncher = async ({ url, proxy, signal }) => {
+  const defaultLauncher = async ({ url, cookie, proxy, signal }) => {
     const browserPath = findLocalBrowser();
     if (!browserPath) {
       throw new Error('未找到本机 Edge/Chrome 浏览器（可通过环境变量 MISTRAL_BROWSER_PATH 指定路径）');
     }
     const port = await getFreePort();
     const userDataDir = mkdtempSync(join(tmpdir(), 'mistral-cf-manual-'));
+    const hasCookie = Boolean(cookie && String(cookie).trim());
     const args = [
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${userDataDir}`,
@@ -179,11 +236,15 @@ export function createCfManualSessionManager({ onCaptured = null, defaultProxy =
       '--no-default-browser-check',
       '--new-window',
       ...(proxy ? [`--proxy-server=${proxy}`] : []),
-      url,
+      hasCookie ? 'about:blank' : url,
     ];
-    const child = spawn(browserPath, args, { stdio: 'ignore', windowsHide: false });
+    const child = spawn(browserPath, args, { detached: true, stdio: 'ignore', windowsHide: false });
     let exited = false;
     child.once('exit', () => { exited = true; });
+
+    if (hasCookie) {
+      await injectCookiesAndNavigate(port, cookie, url, 10000);
+    }
 
     const cleanup = () => {
       try { if (!exited) child.kill(); } catch {}
@@ -232,10 +293,10 @@ export function createCfManualSessionManager({ onCaptured = null, defaultProxy =
     const item = state.items[idx];
     state.status = 'waiting';
     state.currentIndex = idx;
-    state.currentTarget = item.url;
+    state.currentTarget = item.email ? `${item.email} (${item.url})` : item.url;
     item.status = 'waiting';
     item.startedAt = new Date().toISOString();
-    pushLog(`第 ${idx + 1}/${state.total} 个：已打开浏览器 -> ${item.url}，请手动完成 Cloudflare 验证...`);
+    pushLog(`第 ${idx + 1}/${state.total} 个${item.email ? ` (${item.email})` : ''}：${item.cookie ? '已注入账号 Cookie 并' : ''}打开浏览器 -> ${item.url}，请手动完成 Cloudflare 验证...`);
 
     const ctl = new AbortController();
     let skipped = false;
@@ -247,7 +308,7 @@ export function createCfManualSessionManager({ onCaptured = null, defaultProxy =
     let handle = null;
     try {
       const fn = launcher || defaultLauncher;
-      handle = await fn({ url: item.url, proxy, index: idx, signal: ctl.signal });
+      handle = await fn({ url: item.url, cookie: item.cookie || '', email: item.email || '', proxy, index: idx, signal: ctl.signal });
       activeCleanup = () => {
         ctl.abort();
         try { handle?.cleanup?.(); } catch {}
@@ -305,11 +366,23 @@ export function createCfManualSessionManager({ onCaptured = null, defaultProxy =
     const rawTargets = Array.isArray(opts.targets) && opts.targets.length
       ? opts.targets.map((u) => String(u || '').trim()).filter(Boolean)
       : DEFAULT_CF_TARGETS;
-    const count = Math.min(20, Math.max(1, Math.floor(Number(opts.count) || rawTargets.length || 1)));
+    const rawAccounts = Array.isArray(opts.accounts) ? opts.accounts : [];
+    const count = Math.min(20, Math.max(1, Math.floor(Number(opts.count) || rawAccounts.length || rawTargets.length || 1)));
     const items = [];
     for (let i = 0; i < count; i++) {
       const url = rawTargets[i % rawTargets.length];
-      items.push({ index: i, url, status: 'pending', startedAt: null, passedAt: null, cookiePreview: null, error: null });
+      const acc = rawAccounts[i] || rawAccounts[0] || null;
+      items.push({
+        index: i,
+        url,
+        email: acc?.email || '',
+        cookie: acc?.cookie || '',
+        status: 'pending',
+        startedAt: null,
+        passedAt: null,
+        cookiePreview: null,
+        error: null,
+      });
     }
     const runId = ++activeRunId;
     state = {
