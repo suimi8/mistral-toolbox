@@ -160,6 +160,91 @@ export function upsertAccountRecord(config, configFile = null, opts = {}) {
   }
 }
 
+export function writeAccountsAtomic(accountsFile, accountsObj) {
+  const accPath = resolve(accountsFile);
+  mkdirSync(dirname(accPath), { recursive: true });
+  const release = acquireLock(accPath);
+  const payload = JSON.stringify(accountsObj || {}, null, 2) + '\n';
+  try {
+    const tmp = `${accPath}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmp, payload, 'utf8');
+    try {
+      renameSync(tmp, accPath);
+    } catch {
+      writeFileSync(accPath, payload, 'utf8');
+      try { unlinkSync(tmp); } catch {}
+    }
+    return { accountsFile: accPath, count: Object.keys(accountsObj || {}).length };
+  } finally {
+    if (release) release();
+  }
+}
+
+export function deleteAccountsByEmails(accountsFile, emails, { backup = true } = {}) {
+  const accPath = resolve(accountsFile);
+  const targets = new Set(
+    (Array.isArray(emails) ? emails : Array.from(emails || []))
+      .map((e) => String(e || '').trim())
+      .filter(Boolean)
+  );
+  if (!targets.size || !existsSync(accPath)) {
+    const existing = existsSync(accPath) ? loadAccountsFile(accPath) : {};
+    return {
+      accountsFile: accPath,
+      deleted: [],
+      remaining: Object.keys(existing).length,
+      backupFile: null,
+    };
+  }
+  const release = acquireLock(accPath);
+  try {
+    const all = loadAccountsFile(accPath);
+    const deleted = [];
+    for (const email of Object.keys(all)) {
+      if (targets.has(email)) {
+        deleted.push(email);
+      }
+    }
+    if (!deleted.length) {
+      return {
+        accountsFile: accPath,
+        deleted: [],
+        remaining: Object.keys(all).length,
+        backupFile: null,
+      };
+    }
+
+    let backupFile = null;
+    if (backup !== false) {
+      backupFile = `${accPath}.before-prune.bak`;
+      writeFileSync(backupFile, readFileSync(accPath, 'utf8'), 'utf8');
+    }
+
+    for (const email of deleted) {
+      delete all[email];
+    }
+
+    const payload = JSON.stringify(all, null, 2) + '\n';
+    const tmp = `${accPath}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmp, payload, 'utf8');
+    try {
+      renameSync(tmp, accPath);
+    } catch {
+      writeFileSync(accPath, payload, 'utf8');
+      try { unlinkSync(tmp); } catch {}
+    }
+
+    return {
+      accountsFile: accPath,
+      deleted,
+      remaining: Object.keys(all).length,
+      backupFile,
+    };
+  } finally {
+    if (release) release();
+  }
+}
+
 export function luhn(num) {
   const s = String(num || '').replace(/\s/g, '');
   if (!/^\d{12,19}$/.test(s)) return false;

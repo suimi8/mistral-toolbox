@@ -19,6 +19,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadAccountsFile, loadCardPool } from './src/account-store.mjs';
+import { computeAccountBalance, pruneZeroBalanceAccounts, queryAllAccountBalances, summarizeBalances } from './src/balance.mjs';
 import { createMagpieFsTools } from './src/local-fs-tools.mjs';
 import { setChatProxy, setClientProfile } from './src/mistral-api.mjs';
 import { cookieOf, createPoolEngine, DEFAULT_MODEL_IDS, DEFAULT_MODELS_META, normalizeCookieInput } from './src/pool-engine.mjs';
@@ -1028,23 +1029,114 @@ export const MistralPoolPlugin = async (_input, options) => {
         },
       },
       mistral_pool_status: {
-        description: '查看当前 Mistral 账号池统计（Pro/Free 数量、可用卡池、有效性）',
+        description: '查看当前 Mistral 账号池统计（Pro/Free 数量、可用卡池、有效性、缓存总余额与零余额数量）',
         args: { type: 'object', properties: {} },
         async execute() {
           const dir = resolveRegDir(null);
           const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
           const accs = loadAccountsFile(accFile);
-          const list = Object.values(accs);
-          const valid = list.filter((a) => a && a.valid !== false && cookieOf(a));
+          const list = Object.entries(accs);
+          const valid = list.filter(([, a]) => a && a.valid !== false && cookieOf(a));
           const cards = loadCardPool({ cardsDir: dirname(accFile), accountsFile: accFile });
+          const balItems = list.map(([email, a]) => {
+            const balance = computeAccountBalance(a?.budget);
+            return {
+              email,
+              pro: a?.pro === true,
+              balance,
+              confirmedZero: !a?.quota_error && balance.isZero === true,
+              source: 'cached',
+              ok: balance.known,
+            };
+          });
+          const balSummary = summarizeBalances(balItems);
           return JSON.stringify({
             accountsFile: accFile,
             total: list.length,
             validInPool: valid.length,
-            pro: valid.filter((a) => a.pro === true).length,
-            free: valid.filter((a) => a.pro !== true).length,
-            invalid: list.filter((a) => a?.valid === false).length,
+            pro: valid.filter(([, a]) => a.pro === true).length,
+            free: valid.filter(([, a]) => a.pro !== true).length,
+            invalid: list.filter(([, a]) => a?.valid === false).length,
             availableCards: cards.pool.length,
+            currency: balSummary.currency,
+            totalInitial: balSummary.totalInitial,
+            totalUsed: balSummary.totalUsed,
+            totalRemaining: balSummary.totalRemaining,
+            zeroBalanceCount: balSummary.zeroBalanceCount,
+            zeroEmails: balSummary.zeroEmails,
+            totalsByCurrency: balSummary.totalsByCurrency,
+          }, null, 2);
+        },
+      },
+      mistral_query_balances: {
+        description: '查询所有（或指定）Mistral 账号的实时余额与额度使用情况，并将最新余额写回 accounts.json',
+        args: {
+          type: 'object',
+          properties: {
+            emails: { type: 'array', items: { type: 'string' }, description: '可选：仅查询指定的账号邮箱列表' },
+            live: { type: 'boolean', description: '是否联网实时查询 billing.budget（默认 true；false 仅读取缓存）' },
+            concurrency: { type: 'integer', description: '并发查询数（默认 4，最大 20）' },
+            timeoutMs: { type: 'integer', description: '单账号请求超时毫秒数（默认 10000）' },
+            writeBack: { type: 'boolean', description: '是否将最新额度写回 accounts.json（默认 true）' },
+            pruneZero: { type: 'boolean', description: '是否在查询后立即清空确认余额为 0 的账号（默认 false）' },
+            dryRun: { type: 'boolean', description: '演练模式，不写盘也不删号（默认 false）' },
+            proxy: { type: 'string', description: '可选：HTTP 代理地址' },
+          },
+        },
+        async execute(args = {}) {
+          const dir = resolveRegDir(null);
+          const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
+          const res = await queryAllAccountBalances({
+            accountsFile: accFile,
+            emails: Array.isArray(args.emails) ? args.emails : null,
+            live: args.live !== false,
+            concurrency: args.concurrency ?? 4,
+            timeoutMs: args.timeoutMs ?? 10000,
+            writeBack: args.writeBack !== false,
+            pruneZero: args.pruneZero === true,
+            dryRun: args.dryRun === true,
+            proxy: args.proxy || opts.proxy || undefined,
+          });
+          if (!args.dryRun && (args.live !== false || args.pruneZero === true)) {
+            await notifyReloadAfterEnroll(dirname(accFile));
+          }
+          return JSON.stringify({
+            ...res,
+            items: res.items.map(({ budget, ...rest }) => rest),
+          }, null, 2);
+        },
+      },
+      mistral_prune_zero_balance: {
+        description: '联网核验所有 Mistral 账号余额，并永久清空确认余额为 0 的账号（删除前自动生成 .before-prune.bak 备份；查询失败的账号绝不误删）',
+        args: {
+          type: 'object',
+          properties: {
+            emails: { type: 'array', items: { type: 'string' }, description: '可选：仅检查并清理指定的账号邮箱列表' },
+            live: { type: 'boolean', description: '清理前是否联网复核余额（默认 true；建议保持 true 防止误删）' },
+            concurrency: { type: 'integer', description: '并发查询数（默认 4，最大 20）' },
+            timeoutMs: { type: 'integer', description: '单账号请求超时毫秒数（默认 10000）' },
+            dryRun: { type: 'boolean', description: '演练模式，仅列出待清空账号但不实际删除（默认 false）' },
+            proxy: { type: 'string', description: '可选：HTTP 代理地址' },
+          },
+        },
+        async execute(args = {}) {
+          const dir = resolveRegDir(null);
+          const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
+          const res = await pruneZeroBalanceAccounts({
+            accountsFile: accFile,
+            emails: Array.isArray(args.emails) ? args.emails : null,
+            live: args.live !== false,
+            concurrency: args.concurrency ?? 4,
+            timeoutMs: args.timeoutMs ?? 10000,
+            dryRun: args.dryRun === true,
+            proxy: args.proxy || opts.proxy || undefined,
+          });
+          if (!args.dryRun) {
+            await notifyReloadAfterEnroll(dirname(accFile));
+          }
+          return JSON.stringify({
+            ...res,
+            items: res.items.map(({ budget, ...rest }) => rest),
           }, null, 2);
         },
       },

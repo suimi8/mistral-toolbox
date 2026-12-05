@@ -21,6 +21,7 @@ import {
 import { batchRegister, upgradeExistingAccounts } from './registrar.mjs';
 import { loadTokensFile, saveTokensFile, testFeimaoTokens } from './mailbox.mjs';
 import { inspectCardPool, saveCardsFile, loadAccountsFile } from './account-store.mjs';
+import { computeAccountBalance, pruneZeroBalanceAccounts, queryAllAccountBalances, summarizeBalances } from './balance.mjs';
 import { renderPanelHtml } from './panel-html.mjs';
 import {
   buildToolsPlan,
@@ -340,8 +341,10 @@ export function createPoolEngine(options = {}) {
     }
     let proSkipped = 0;
     let invalidSkipped = 0;
+    let zeroSkipped = 0;
     for (const [email, acc] of Object.entries(allAccounts)) {
       if (acc?.valid === false) { invalidSkipped++; continue; }
+      if (!acc?.quota_error && computeAccountBalance(acc?.budget).isZero) { zeroSkipped++; continue; }
       const pro = acc?.pro === true;
       if (proOnly && !pro) { proSkipped++; continue; }
       entries.push([email, cookieOf(acc), pro]);
@@ -1185,6 +1188,44 @@ export function createPoolEngine(options = {}) {
     if (method === 'GET' && path === '/admin/accounts') {
       return jsonRes(200, accountsSummary());
     }
+    if (method === 'GET' && path === '/admin/balances') {
+      const data = await queryBalances({ live: false });
+      return jsonRes(200, { ok: true, ...data });
+    }
+    if (method === 'POST' && path === '/admin/balances/query') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      try {
+        const res = await queryBalances({
+          emails: Array.isArray(body?.emails) ? body.emails : null,
+          live: body?.live !== false,
+          concurrency: body?.concurrency,
+          timeoutMs: body?.timeoutMs,
+          writeBack: body?.writeBack !== false,
+          pruneZero: body?.pruneZero === true,
+          dryRun: body?.dryRun === true,
+        });
+        return jsonRes(200, { ok: true, ...res });
+      } catch (e) {
+        return jsonRes(500, { error: { message: e.message || String(e), type: 'balance_query_error' } });
+      }
+    }
+    if (method === 'POST' && path === '/admin/balances/prune') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      try {
+        const res = await pruneZeroBalances({
+          emails: Array.isArray(body?.emails) ? body.emails : null,
+          live: body?.live !== false,
+          concurrency: body?.concurrency,
+          timeoutMs: body?.timeoutMs,
+          dryRun: body?.dryRun === true,
+        });
+        return jsonRes(200, { ok: true, ...res });
+      } catch (e) {
+        return jsonRes(500, { error: { message: e.message || String(e), type: 'balance_prune_error' } });
+      }
+    }
     if (method === 'GET' && path === '/admin/usage') {
       return jsonRes(200, { estimated: true, ...usageStats() });
     }
@@ -1407,6 +1448,7 @@ export function createPoolEngine(options = {}) {
       if (!rec) continue;
       seen.add(email);
       const live = liveByEmail.get(email);
+      const balance = computeAccountBalance(rec.budget);
       rows.push({
         email,
         pro: rec.pro === true,
@@ -1416,10 +1458,14 @@ export function createPoolEngine(options = {}) {
         registeredAt: rec.registered_at || null,
         authFailed: !!live?.authFailed,
         blockedFor: live && live.blockedUntil > now ? Math.ceil((live.blockedUntil - now) / 1000) : 0,
+        balance,
+        quotaCheckedAt: rec.quota_checked_at || null,
+        quotaError: rec.quota_error || null,
       });
     }
     for (const a of pool) {
       if (seen.has(a.email)) continue;
+      const balance = computeAccountBalance(a.budget);
       rows.push({
         email: a.email,
         pro: a.pro === true,
@@ -1429,16 +1475,92 @@ export function createPoolEngine(options = {}) {
         registeredAt: null,
         authFailed: !!a.authFailed,
         blockedFor: a.blockedUntil > now ? Math.ceil((a.blockedUntil - now) / 1000) : 0,
+        balance,
+        quotaCheckedAt: a.quotaCheckedAt || null,
+        quotaError: null,
       });
     }
+    const balSummary = summarizeBalances(rows.map((r) => ({
+      email: r.email,
+      pro: r.pro,
+      balance: r.balance,
+      confirmedZero: !r.quotaError && r.balance?.isZero === true,
+      source: 'cached',
+      ok: Boolean(r.balance?.known),
+    })));
     return {
       total: rows.length,
       inPool: pool.length,
       pro: rows.filter((r) => r.pro && r.valid).length,
       free: rows.filter((r) => !r.pro && r.valid).length,
       invalid: rows.filter((r) => !r.valid).length,
+      zeroBalance: balSummary.zeroBalanceCount,
+      currency: balSummary.currency,
+      totalInitial: balSummary.totalInitial,
+      totalUsed: balSummary.totalUsed,
+      totalRemaining: balSummary.totalRemaining,
+      totalsByCurrency: balSummary.totalsByCurrency,
       accounts: rows,
     };
+  }
+
+  function buildInMemoryAccountsMap() {
+    const map = {};
+    for (const [email, rec] of Object.entries(allAccounts || {})) {
+      if (rec) map[email] = { ...rec };
+    }
+    for (const a of pool) {
+      if (!map[a.email]) {
+        map[a.email] = {
+          email: a.email,
+          cookie: a.cookie,
+          pro: a.pro === true,
+          valid: !a.authFailed,
+          budget: a.budget || null,
+          quota_checked_at: a.quotaCheckedAt || null,
+        };
+      }
+    }
+    return map;
+  }
+
+  async function queryBalances(opts = {}) {
+    const hasDisk = Boolean(accountsFile && existsSync(accountsFile));
+    const memMap = hasDisk ? null : buildInMemoryAccountsMap();
+    const res = await queryAllAccountBalances({
+      accountsFile: hasDisk ? accountsFile : null,
+      accountsMap: memMap,
+      emails: opts.emails || null,
+      live: opts.live !== false,
+      concurrency: opts.concurrency ?? 4,
+      timeoutMs: opts.timeoutMs ?? 10000,
+      writeBack: hasDisk && opts.writeBack !== false,
+      pruneZero: opts.pruneZero === true,
+      dryRun: opts.dryRun === true,
+    });
+    if (!hasDisk) {
+      const byEmail = new Map(res.items.map((it) => [it.email, it]));
+      const deletedSet = new Set(res.pruned && !res.dryRun ? (res.pruned.deleted || []) : []);
+      for (let i = pool.length - 1; i >= 0; i--) {
+        const a = pool[i];
+        if (deletedSet.has(a.email)) {
+          pool.splice(i, 1);
+          continue;
+        }
+        const item = byEmail.get(a.email);
+        if (item?.ok && item.budget) {
+          a.budget = item.budget;
+          a.quotaCheckedAt = item.quotaCheckedAt;
+        }
+      }
+    } else if (opts.live !== false || opts.pruneZero === true) {
+      reloadPool(opts.pruneZero && !opts.dryRun && res.pruned?.deleted?.length ? '清空零余额账号' : '余额查询');
+    }
+    return res;
+  }
+
+  async function pruneZeroBalances(opts = {}) {
+    return queryBalances({ ...opts, pruneZero: true });
   }
 
   const snapJob = ({ _promise, _ctl, ...rest }) => rest;
@@ -1689,6 +1811,8 @@ export function createPoolEngine(options = {}) {
     getApiKey: () => apiKey,
     poolStatus,
     accountsSummary,
+    queryBalances,
+    pruneZeroBalances,
     getTokensInfo,
     saveTokens,
     probeTokens,

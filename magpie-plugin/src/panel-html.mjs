@@ -165,6 +165,7 @@ export function renderPanelHtml() {
     <div class="stat"><div class="stat-label">反代在线账号</div><div class="stat-val" id="stTotal">-</div></div>
     <div class="stat"><div class="stat-label">Pro 账号（可用 / 总数）</div><div class="stat-val" style="color:var(--pro)" id="stPro">-</div></div>
     <div class="stat"><div class="stat-label">Free 账号（可用 / 总数）</div><div class="stat-val" style="color:var(--free)" id="stFree">-</div></div>
+    <div class="stat"><div class="stat-label">总剩余额度 / 零余额</div><div class="stat-val" style="font-size:18px" id="stBalance">-</div></div>
     <div class="stat"><div class="stat-label">当前调度策略</div><div class="stat-val" style="font-size:15px;margin-top:8px" id="stStrat">-</div></div>
   </div>
 
@@ -259,19 +260,24 @@ export function renderPanelHtml() {
 
   <div class="card">
     <h2>
-      <span>账号池明细（accounts.json 与运行态）</span>
-      <div class="pill-group">
-        <button id="fltAll" class="active" type="button" onclick="setFilter('all')">全部</button>
-        <button id="fltPro" type="button" onclick="setFilter('pro')">仅 Pro</button>
-        <button id="fltFree" type="button" onclick="setFilter('free')">仅 Free</button>
+      <span>账号池明细（accounts.json 与运行态）<span id="balStatusToast" class="muted" style="font-size:12px;font-weight:400;margin-left:10px"></span></span>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <div class="pill-group">
+          <button id="fltAll" class="active" type="button" onclick="setFilter('all')">全部</button>
+          <button id="fltPro" type="button" onclick="setFilter('pro')">仅 Pro</button>
+          <button id="fltFree" type="button" onclick="setFilter('free')">仅 Free</button>
+          <button id="fltZero" type="button" onclick="setFilter('zero')">零余额</button>
+        </div>
+        <button id="btnQueryBal" class="btn-secondary" type="button" onclick="queryAllBalances()">查询全部余额</button>
+        <button id="btnPruneZero" class="btn-danger" type="button" onclick="pruneZeroBalances()">清空零余额账号</button>
       </div>
     </h2>
     <div class="table-wrap">
       <table>
         <thead>
-          <tr><th>#</th><th>邮箱</th><th>等级</th><th>入池状态</th><th>有效</th><th>冷却剩余</th><th>注册时间</th></tr>
+          <tr><th>#</th><th>邮箱</th><th>等级</th><th>入池状态</th><th>有效</th><th>余额 / 总额</th><th>冷却剩余</th><th>注册时间</th></tr>
         </thead>
-        <tbody id="accTbody"><tr><td colspan="7" class="muted">加载中...</td></tr></tbody>
+        <tbody id="accTbody"><tr><td colspan="8" class="muted">加载中...</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -320,27 +326,45 @@ function setFilter(f) {
   el('fltAll').classList.toggle('active', f === 'all');
   el('fltPro').classList.toggle('active', f === 'pro');
   el('fltFree').classList.toggle('active', f === 'free');
+  el('fltZero').classList.toggle('active', f === 'zero');
   renderAccounts();
+}
+
+function fmtBalanceCell(r) {
+  const b = r.balance;
+  if (r.quotaError) return '<span class="badge badge-warn" title="' + esc(r.quotaError) + '">查询失败</span>';
+  if (!b || !b.known) {
+    return '<span class="muted">未查询</span>';
+  }
+  const cur = b.currency || 'EUR';
+  const rem = b.remaining != null ? b.remaining.toFixed(2) : '-';
+  const init = b.initial != null ? b.initial.toFixed(2) : '-';
+  const pct = b.usagePercentage != null ? (b.usagePercentage + '%') : '-';
+  const txt = esc(rem + ' / ' + init + ' ' + cur + ' (' + pct + ')' + (b.paygEnabled ? ' PAYG' : ''));
+  if (!r.quotaError && b.isZero) return '<span class="badge badge-err">0 余额</span> <span class="muted">' + txt + '</span>';
+  return txt;
 }
 
 function renderAccounts() {
   const rows = cachedAccounts.filter((r) => {
     if (currentFilter === 'pro') return r.pro;
     if (currentFilter === 'free') return !r.pro;
+    if (currentFilter === 'zero') return !r.quotaError && r.balance && r.balance.isZero;
     return true;
   });
   const tb = el('accTbody');
   if (!rows.length) {
-    tb.innerHTML = '<tr><td colspan="7" class="muted">暂无符合条件的账号</td></tr>';
+    tb.innerHTML = '<tr><td colspan="8" class="muted">暂无符合条件的账号</td></tr>';
     return;
   }
   tb.innerHTML = rows.map((r, i) => {
     const tier = r.pro ? '<span class="badge badge-pro">Pro</span>' : '<span class="badge badge-free">Free</span>';
     const inP = r.inPool ? '<span class="badge badge-ok">在线</span>' : '<span class="badge badge-warn">未入池</span>';
     const val = r.valid && !r.authFailed ? '<span class="badge badge-ok">有效</span>' : '<span class="badge badge-err">失效</span>';
+    const balHtml = fmtBalanceCell(r);
     const blk = r.blockedFor > 0 ? (r.blockedFor + 's') : '-';
     const ts = r.registeredAt ? String(r.registeredAt).replace('T', ' ').slice(0, 19) : '-';
-    return '<tr><td>' + (i + 1) + '</td><td>' + esc(r.email) + '</td><td>' + tier + '</td><td>' + inP + '</td><td>' + val + '</td><td>' + blk + '</td><td>' + esc(ts) + '</td></tr>';
+    return '<tr><td>' + (i + 1) + '</td><td>' + esc(r.email) + '</td><td>' + tier + '</td><td>' + inP + '</td><td>' + val + '</td><td>' + balHtml + '</td><td>' + blk + '</td><td>' + esc(ts) + '</td></tr>';
   }).join('');
 }
 
@@ -356,6 +380,8 @@ async function refreshStatus() {
     el('stTotal').textContent = pool.available + ' / ' + pool.total;
     el('stPro').textContent = pool.proAvailable + ' / ' + pool.proCount;
     el('stFree').textContent = pool.freeAvailable + ' / ' + pool.freeCount;
+    const remStr = acc.totalRemaining != null ? (Number(acc.totalRemaining).toFixed(2) + ' ' + (acc.currency || 'EUR')) : '-';
+    el('stBalance').textContent = remStr + ' / ' + (acc.zeroBalance || 0) + ' 个';
     const isRR = pool.poolStrategy === 'round-robin';
     el('stStrat').textContent = isRR ? 'Pro + Free 混合轮询（全部账号均参与反代）' : 'Pro 优先，全部冷却后切换 Free';
     el('stratRR').classList.toggle('active', isRR);
@@ -366,6 +392,53 @@ async function refreshStatus() {
   } catch (e) {
     el('healthBadge').textContent = '连接失败: ' + e.message;
     el('healthBadge').className = 'badge badge-err';
+  }
+}
+
+async function queryAllBalances() {
+  const b1 = el('btnQueryBal');
+  const b2 = el('btnPruneZero');
+  const toast = el('balStatusToast');
+  b1.disabled = true;
+  b2.disabled = true;
+  toast.textContent = '正在联网查询全部账号余额，请稍候...';
+  toast.style.color = 'var(--muted)';
+  try {
+    const d = await api('/admin/balances/query', { method: 'POST', body: JSON.stringify({ live: true, concurrency: 5 }) });
+    const msg = '查询完成：成功 ' + d.liveSucceeded + ' / ' + d.total + '，总剩余 ' + Number(d.totalRemaining || 0).toFixed(2) + ' ' + (d.currency || 'EUR') + '，零余额 ' + (d.zeroBalanceCount || 0) + ' 个';
+    toast.textContent = msg;
+    toast.style.color = 'var(--ok)';
+    await refreshStatus();
+  } catch (e) {
+    toast.textContent = '查询余额失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  } finally {
+    b1.disabled = false;
+    b2.disabled = false;
+  }
+}
+
+async function pruneZeroBalances() {
+  if (!confirm('确认联网复核所有账号余额并永久删除确认余额为 0 的账号？（删除前会自动备份 accounts.json.before-prune.bak）')) return;
+  const b1 = el('btnQueryBal');
+  const b2 = el('btnPruneZero');
+  const toast = el('balStatusToast');
+  b1.disabled = true;
+  b2.disabled = true;
+  toast.textContent = '正在核验余额并清理零余额账号...';
+  toast.style.color = 'var(--muted)';
+  try {
+    const d = await api('/admin/balances/prune', { method: 'POST', body: JSON.stringify({ live: true, concurrency: 5 }) });
+    const delN = d.pruned?.deleted?.length || 0;
+    toast.textContent = '清理完成：已删除 ' + delN + ' 个零余额账号，剩余 ' + (d.pruned?.remaining ?? d.total) + ' 个账号';
+    toast.style.color = delN > 0 ? 'var(--ok)' : 'var(--muted)';
+    await refreshStatus();
+  } catch (e) {
+    toast.textContent = '清理失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  } finally {
+    b1.disabled = false;
+    b2.disabled = false;
   }
 }
 

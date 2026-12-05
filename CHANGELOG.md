@@ -1,5 +1,16 @@
 # 更新日志
 
+## [1.5.0] - 2026-12-05
+
+### 新增
+
+- **全量账号余额查询与零余额安全清空**：
+  - 新增 [`src/balance.mjs`](magpie-plugin/src/balance.mjs) 与 `src/account-store.mjs` 中的原子写入/备份删号能力（`writeAccountsAtomic`、`deleteAccountsByEmails`）：并发查询全部 `billing.budget` 额度，精确计算剩余金额与已用比例，按币种汇总，并在清空零余额账号前自动生成 `accounts.json.before-prune.bak` 备份；强制防误删保护：凡联网查询超时、网络错误或 403/401 失败（即使曾缓存过 100% 用量）均绝不判定为零余额删号。
+  - **调度器与 HTTP 管理端点（`src/pool-engine.mjs`）**：新增 `GET /admin/balances`、`POST /admin/balances/query`、`POST /admin/balances/prune`，在 `accountsSummary()` 中汇总总额并逐号附带 `balance` 字段；`reloadPool()` 自动将已确认无 `quota_error` 的零余额账号移出活跃路由池。
+  - **Web 控制台 `/panel`（`src/panel-html.mjs`）**：新增「总剩余额度 / 零余额」统计卡片、「零余额」筛选按钮、「查询全部余额」与「清空零余额账号」操作按钮及表格余额列。
+  - **Magpie MCP 工具（`index.mjs`）**：新增 `mistral_query_balances` 与 `mistral_prune_zero_balance`，并在 `mistral_pool_status` 返回缓存总额、币种分桶及零余额统计。
+  - **CLI 工具（`tools/balances.mjs` & `tools/inspect-pool.mjs`）**：新增 `tools/balances.mjs`（`bin: mistral-balances`、`--prune-zero`、`--cached`、`--dry-run`、`--concurrency`、`--proxy-admin`、`--json`），同时为 `tools/inspect-pool.mjs` 增补 `--prune-zero` 与剩余金额展示。
+
 ## [1.4.3] - 2026-12-05
 
 ### 修复

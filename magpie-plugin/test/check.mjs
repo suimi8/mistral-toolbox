@@ -17,12 +17,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import pluginEntry, { MistralPoolPlugin, _internal } from '../index.mjs';
+import { computeAccountBalance, pruneZeroBalanceAccounts, queryAllAccountBalances } from '../src/balance.mjs';
 import { createMcpHttpHandler, handleMcpJsonRpc } from '../src/local-fs-mcp.mjs';
 import { executeLocalFsTool } from '../src/local-fs-tools.mjs';
 import { clearUploadCache, foldStream, sendChat, setRequestTransport, setUpstreamOrigin } from '../src/mistral-api.mjs';
@@ -2216,6 +2217,234 @@ await test('支持无 arguments 外壳的扁平顶层参数及 Anthropic input �
   assert.equal(rUndecl.calls.length, 0);
   const rEmptyFlat = extractToolCalls('```\n[{"name":"write"}]\n```', declared);
   assert.equal(rEmptyFlat.calls.length, 0);
+});
+
+// ---------- 28. 全量账号余额查询、零余额保护与安全清空（含 HTTP 管理接口与 MCP 工具） ----------
+await test('账号余额计算、实时查询写回、零余额安全清空（故障不误删）及管理端点与 MCP 工具', async () => {
+  // 1) computeAccountBalance 各类边界情况
+  assert.deepEqual(computeAccountBalance(null), {
+    known: false,
+    currency: null,
+    initial: null,
+    used: null,
+    remaining: null,
+    usagePercentage: null,
+    paygEnabled: false,
+    resetAt: null,
+    expired: false,
+    isZero: false,
+  });
+
+  const proBal = computeAccountBalance({
+    usage_percentage: 0,
+    initial_budget: 255,
+    currency: 'EUR',
+    reset_at: '2027-01-01T00:00:00Z',
+    payg_enabled: false,
+  });
+  assert.equal(proBal.known, true);
+  assert.equal(proBal.remaining, 255);
+  assert.equal(proBal.used, 0);
+  assert.equal(proBal.isZero, false);
+
+  const zeroFreeBal = computeAccountBalance({
+    usage_percentage: 100,
+    initial_budget: 8.5,
+    currency: 'EUR',
+    reset_at: '2027-01-01T00:00:00Z',
+    payg_enabled: false,
+  });
+  assert.equal(zeroFreeBal.remaining, 0);
+  assert.equal(zeroFreeBal.used, 8.5);
+  assert.equal(zeroFreeBal.isZero, true);
+
+  const paygBal = computeAccountBalance({
+    usage_percentage: 100,
+    initial_budget: 8.5,
+    currency: 'EUR',
+    reset_at: '2027-01-01T00:00:00Z',
+    payg_enabled: true,
+  });
+  assert.equal(paygBal.isZero, false);
+
+  const expiredBal = computeAccountBalance({
+    usage_percentage: 100,
+    initial_budget: 8.5,
+    currency: 'EUR',
+    reset_at: '2020-01-01T00:00:00Z',
+    payg_enabled: false,
+  });
+  assert.equal(expiredBal.expired, true);
+  assert.equal(expiredBal.isZero, false);
+
+  // 2) 临时 accounts.json + 模拟 billing.budget（含 403 报错账号）
+  const dir = mkdtempSync(join(tmpdir(), 'mistral-bal-'));
+  const accFile = join(dir, 'accounts.json');
+  const seed = {
+    'pro-ok@test.local': {
+      email: 'pro-ok@test.local',
+      session: { cookies: { ory_session_1: 'pro_ok' } },
+      pro: true,
+      valid: true,
+    },
+    'free-zero@test.local': {
+      email: 'free-zero@test.local',
+      session: { cookies: { ory_session_1: 'free_zero' } },
+      pro: false,
+      valid: true,
+    },
+    'err-403@test.local': {
+      email: 'err-403@test.local',
+      session: { cookies: { ory_session_1: 'err_403' } },
+      pro: false,
+      valid: true,
+      // 哪怕曾缓存过 100%，当本次联网查询失败（403）时也绝不可被判定为零余额删掉
+      budget: { usage_percentage: 100, initial_budget: 8.5, currency: 'EUR', reset_at: '2027-01-01T00:00:00Z' },
+    },
+  };
+  writeFileSync(accFile, JSON.stringify(seed, null, 2) + '\n', 'utf8');
+
+  let freeZeroUsagePct = 100;
+  setRequestTransport(async (cookie, opts) => {
+    if (!opts.path.startsWith('/api/trpc/billing.budget')) {
+      return { status: 404, headers: {}, text: 'not found' };
+    }
+    if (cookie.includes('pro_ok')) {
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify([{
+          result: {
+            data: {
+              json: {
+                usage_percentage: 10,
+                initial_budget: 255,
+                currency: 'EUR',
+                reset_at: '2027-01-01T00:00:00Z',
+                payg_enabled: false,
+              },
+            },
+          },
+        }]),
+      };
+    }
+    if (cookie.includes('free_zero')) {
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify([{
+          result: {
+            data: {
+              json: {
+                usage_percentage: freeZeroUsagePct,
+                initial_budget: 8.5,
+                currency: 'EUR',
+                reset_at: '2027-01-01T00:00:00Z',
+                payg_enabled: false,
+              },
+            },
+          },
+        }]),
+      };
+    }
+    if (cookie.includes('err_403')) {
+      return { status: 403, headers: {}, text: 'cf challenged' };
+    }
+    return { status: 500, headers: {}, text: 'unexpected' };
+  });
+
+  try {
+    // 2a) 全量实时查询并写回
+    const qRes = await queryAllAccountBalances({ accountsFile: accFile, concurrency: 2, writeBack: true });
+    assert.equal(qRes.total, 3);
+    assert.equal(qRes.liveSucceeded, 2);
+    assert.equal(qRes.liveFailed, 1);
+    assert.equal(qRes.zeroBalanceCount, 1);
+    assert.deepEqual(qRes.zeroEmails, ['free-zero@test.local']);
+    assert.equal(qRes.totalRemaining, 229.5);
+
+    const errRow = qRes.items.find((it) => it.email === 'err-403@test.local');
+    assert.equal(errRow.ok, false);
+    assert.equal(errRow.balance.isZero, false);
+    assert.equal(errRow.confirmedZero, false);
+
+    const diskAfterQuery = JSON.parse(readFileSync(accFile, 'utf8'));
+    assert.equal(diskAfterQuery['pro-ok@test.local'].budget.initial_budget, 255);
+    assert.ok(diskAfterQuery['pro-ok@test.local'].quota_checked_at);
+    assert.ok(diskAfterQuery['err-403@test.local'].quota_error);
+
+    // 2b) PoolEngine HTTP 管理接口：reload 应自动跳过 free-zero，保留 pro-ok 和 err-403
+    const eng = createPoolEngine({ accountsFile: accFile, quiet: true });
+    eng.reloadPool('init');
+    assert.equal(eng.pool.length, 2, 'reloadPool should exclude confirmed zero-balance account from active routing pool');
+
+    const rGet = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/balances');
+    assert.equal(rGet.status, 200);
+    const jGet = await rGet.json();
+    assert.equal(jGet.total, 3);
+    assert.equal(jGet.zeroBalanceCount, 1);
+
+    // dryRun 演练不删号
+    const rDry = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/balances/prune', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dryRun: true, live: true }),
+    });
+    assert.equal(rDry.status, 200);
+    const jDry = await rDry.json();
+    assert.equal(jDry.pruned.dryRun, true);
+    assert.deepEqual(jDry.pruned.deleted, ['free-zero@test.local']);
+    assert.ok(JSON.parse(readFileSync(accFile, 'utf8'))['free-zero@test.local']);
+
+    // 真正清空零余额账号并生成 .before-prune.bak 备份
+    const rPrune = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/balances/prune', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ live: true }),
+    });
+    assert.equal(rPrune.status, 200);
+    const jPrune = await rPrune.json();
+    assert.deepEqual(jPrune.pruned.deleted, ['free-zero@test.local']);
+    assert.equal(jPrune.pruned.remaining, 2);
+    assert.equal(existsSync(`${accFile}.before-prune.bak`), true);
+    const bakJson = JSON.parse(readFileSync(`${accFile}.before-prune.bak`, 'utf8'));
+    assert.ok(bakJson['free-zero@test.local'], 'backup should retain deleted zero-balance account');
+
+    const diskAfterPrune = JSON.parse(readFileSync(accFile, 'utf8'));
+    assert.equal(diskAfterPrune['free-zero@test.local'], undefined);
+    assert.ok(diskAfterPrune['pro-ok@test.local']);
+    assert.ok(diskAfterPrune['err-403@test.local'], '403 transient failure must never be deleted');
+
+    // 2c) MCP 工具 mistral_query_balances & mistral_prune_zero_balance & mistral_pool_status
+    // 放回一个 0 余额账号并用插件内置工具清理
+    diskAfterPrune['free-zero-2@test.local'] = {
+      email: 'free-zero-2@test.local',
+      session: { cookies: { ory_session_1: 'free_zero' } },
+      pro: false,
+      valid: true,
+    };
+    writeFileSync(accFile, JSON.stringify(diskAfterPrune, null, 2) + '\n', 'utf8');
+
+    const hooks = await MistralPoolPlugin({}, { accountsFile: accFile, autoStart: false, inProcess: true });
+    const mcpQuery = JSON.parse(await hooks.tool.mistral_query_balances.execute({ live: true, concurrency: 2 }));
+    assert.equal(mcpQuery.zeroBalanceCount, 1);
+    assert.deepEqual(mcpQuery.zeroEmails, ['free-zero-2@test.local']);
+
+    const mcpStatusBefore = JSON.parse(await hooks.tool.mistral_pool_status.execute());
+    assert.equal(mcpStatusBefore.zeroBalanceCount, 1);
+    assert.equal(mcpStatusBefore.totalRemaining, 229.5);
+
+    const mcpPrune = JSON.parse(await hooks.tool.mistral_prune_zero_balance.execute({ live: true, concurrency: 2 }));
+    assert.deepEqual(mcpPrune.pruned.deleted, ['free-zero-2@test.local']);
+    assert.equal(mcpPrune.pruned.remaining, 2);
+
+    const mcpStatusAfter = JSON.parse(await hooks.tool.mistral_pool_status.execute());
+    assert.equal(mcpStatusAfter.total, 2);
+    assert.equal(mcpStatusAfter.zeroBalanceCount, 0);
+  } finally {
+    setRequestTransport(null);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');

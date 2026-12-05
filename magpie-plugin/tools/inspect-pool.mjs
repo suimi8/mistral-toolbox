@@ -14,6 +14,8 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkWhoami, fetchBudget, fetchSession, setChatProxy, trpcQuery } from '../src/mistral-api.mjs';
 import { cookieOf } from '../src/pool-engine.mjs';
+import { computeAccountBalance } from '../src/balance.mjs';
+import { deleteAccountsByEmails } from '../src/account-store.mjs';
 
 export async function inspectAccount(cookie, { timeoutMs = 10000, proxy = undefined } = {}) {
   if (!cookie) {
@@ -74,6 +76,7 @@ export async function inspectPoolFile({
   includeInvalid = false,
   filterEmail = null,
   dryRun = false,
+  pruneZero = false,
   proxy = undefined,
 } = {}) {
   const accPath = resolve(accountsFile);
@@ -114,6 +117,16 @@ export async function inspectPoolFile({
 
   if (updated && existsSync(accPath)) atomicWriteJson(accPath, accounts);
 
+  let pruned = null;
+  if (pruneZero && existsSync(accPath)) {
+    const zeroEmails = results
+      .filter((r) => r.valid === true && r.budget && computeAccountBalance(r.budget).isZero)
+      .map((r) => r.email);
+    pruned = dryRun
+      ? { dryRun: true, deleted: zeroEmails, remaining: Math.max(0, Object.keys(accounts).length - zeroEmails.length), backupFile: null }
+      : { dryRun: false, ...deleteAccountsByEmails(accPath, zeroEmails, { backup: true }) };
+  }
+
   const summary = {
     total: Object.keys(accounts).length,
     checked: results.length,
@@ -122,6 +135,7 @@ export async function inspectPoolFile({
     invalid: results.filter((r) => r.valid === false).length,
     blocked: results.filter((r) => r.valid === null).length,
     updated: !dryRun && updated,
+    pruned,
     results,
   };
   return summary;
@@ -138,6 +152,7 @@ async function main() {
   const filterEmail = argOf('--email', null);
   const includeInvalid = argv.includes('--all');
   const dryRun = argv.includes('--dry-run');
+  const pruneZero = argv.includes('--prune-zero');
   const jsonOut = argv.includes('--json');
   const proxy = argOf('--proxy', undefined);
   if (proxy) setChatProxy(proxy);
@@ -148,6 +163,7 @@ async function main() {
     includeInvalid,
     filterEmail,
     dryRun,
+    pruneZero,
     proxy,
   });
 
@@ -158,9 +174,15 @@ async function main() {
   console.log(`已检 ${res.checked} 个账号（有效 ${res.valid}，Pro ${res.pro}，失效 ${res.invalid}，阻塞/未知 ${res.blocked}）${res.updated ? ' — 已更新 accounts.json' : '（dry-run 未写入）'}`);
   for (const r of res.results) {
     const badge = r.valid === true ? (r.pro ? '[PRO]' : '[FREE]') : (r.valid === false ? '[INVALID]' : '[UNKNOWN]');
-    const pct = r.budget && typeof r.budget.usage_percentage === 'number' ? ` · 已用 ${Math.round(r.budget.usage_percentage)}%` : '';
+    const bal = computeAccountBalance(r.budget);
+    const balTxt = bal.known
+      ? ` · 剩余 ${bal.remaining != null ? bal.remaining.toFixed(2) : '-'} ${bal.currency || 'EUR'} (${bal.usagePercentage ?? '-'}%)${bal.isZero ? ' [0余额]' : ''}`
+      : (r.budget && typeof r.budget.usage_percentage === 'number' ? ` · 已用 ${Math.round(r.budget.usage_percentage)}%` : '');
     const err = r.error ? ` · ${r.error}` : '';
-    console.log(`  ${badge.padEnd(9)} ${r.email}${pct}${err}`);
+    console.log(`  ${badge.padEnd(9)} ${r.email}${balTxt}${err}`);
+  }
+  if (res.pruned) {
+    console.log(`${res.dryRun ? '[dry-run] 预计清理' : '已清理'} ${res.pruned.deleted.length} 个零余额账号，剩余 ${res.pruned.remaining} 个`);
   }
 }
 
