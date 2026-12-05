@@ -146,6 +146,11 @@ export function renderPanelHtml() {
         <button id="stratRR" type="button" onclick="setStrategy('round-robin')">Pro + Free 混合轮询</button>
         <button id="stratPF" type="button" onclick="setStrategy('pro-first')">Pro 优先 / Free 兜底</button>
       </div>
+      <div class="pill-group" title="模型 DuckDuckGo 自动联网搜索模式">
+        <button id="wsAuto" type="button" onclick="setWebSearchMode('auto')">联网：自动</button>
+        <button id="wsAlways" type="button" onclick="setWebSearchMode('always')">总是</button>
+        <button id="wsOff" type="button" onclick="setWebSearchMode('off')">关闭</button>
+      </div>
       <button type="button" onclick="reloadPool()">热刷新账号池</button>
     </div>
   </div>
@@ -550,6 +555,10 @@ async function refreshStatus() {
     el('stStrat').textContent = isRR ? 'Pro + Free 混合轮询（全部账号均参与反代）' : 'Pro 优先，全部冷却后切换 Free';
     el('stratRR').classList.toggle('active', isRR);
     el('stratPF').classList.toggle('active', !isRR);
+    const wsMode = pool.webSearchMode || 'auto';
+    el('wsAuto').classList.toggle('active', wsMode === 'auto');
+    el('wsAlways').classList.toggle('active', wsMode === 'always');
+    el('wsOff').classList.toggle('active', wsMode === 'off');
     cachedAccounts = acc.accounts || [];
     if (initialEnrolledSnapshot == null) initialEnrolledSnapshot = acc.accounts?.length || 0;
     renderLowBalance();
@@ -692,6 +701,15 @@ async function setStrategy(strategy) {
     await refreshStatus();
   } catch (e) {
     alert('切换策略失败: ' + e.message);
+  }
+}
+
+async function setWebSearchMode(mode) {
+  try {
+    await api('/admin/web-search-mode', { method: 'POST', body: JSON.stringify({ mode }) });
+    await refreshStatus();
+  } catch (e) {
+    alert('切换联网模式失败: ' + e.message);
   }
 }
 

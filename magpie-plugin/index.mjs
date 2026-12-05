@@ -127,6 +127,7 @@ function resolvePoolFiles(opts, metadata, dir) {
     profileFile: pick(opts?.profileFile, 'client_profile.txt'),
     usageFile: opts?.usageFile ? resolve(opts.usageFile) : (baseDir ? join(baseDir, 'usage_stats.json') : null),
     strategyFile: opts?.strategyFile ? resolve(opts.strategyFile) : (baseDir ? join(baseDir, 'pool_strategy.txt') : null),
+    webSearchModeFile: opts?.webSearchModeFile ? resolve(opts.webSearchModeFile) : (baseDir ? join(baseDir, 'web_search_mode.txt') : null),
   };
 }
 
@@ -151,12 +152,14 @@ function buildSpawnArgs(script, port, cwd, opts = {}, key = '') {
   if (opts.accountsFile) args.push('--accounts', resolve(opts.accountsFile));
   if (opts.proOnly) args.push('--pro-only');
   if (opts.poolStrategy) args.push('--pool-strategy', String(opts.poolStrategy));
+  if (opts.webSearchMode) args.push('--web-search-mode', String(opts.webSearchMode));
   if (opts.exposeReasoning) args.push('--expose-reasoning');
   if (opts.proxy) args.push('--proxy', String(opts.proxy));
   if (opts.clientProfile) args.push('--client-profile', String(opts.clientProfile));
   if (opts.keyFile) args.push('--key-file', resolve(opts.keyFile));
   if (opts.profileFile) args.push('--profile-file', resolve(opts.profileFile));
   if (opts.usageFile) args.push('--usage-file', resolve(opts.usageFile));
+  if (opts.webSearchModeFile) args.push('--web-search-mode-file', resolve(opts.webSearchModeFile));
   const hasKeyFile = (opts.keyFile && existsSync(opts.keyFile)) || existsSync(join(cwd, 'proxy_key.txt'));
   if (opts.apiKey) args.push('--api-key', String(opts.apiKey));
   else if (key && !hasKeyFile && key !== 'mistral-pool-inprocess') args.push('--api-key', key);
@@ -385,6 +388,26 @@ export const MistralPoolPlugin = async (_input, options) => {
     return 'round-robin';
   }
 
+  function readMagpieWebSearchOpt() {
+    try {
+      const fn = _input?.magpie?.option;
+      if (typeof fn === 'function') {
+        const v = fn(PROVIDER_ID, 'duckduckgo_web_search');
+        if (typeof v === 'boolean') return v;
+      }
+    } catch {}
+    return null;
+  }
+
+  function effectiveWebSearchMode() {
+    if (opts.webSearchMode === 'always' || opts.webSearchMode === 'off' || opts.webSearchMode === 'auto') {
+      return opts.webSearchMode;
+    }
+    const wsOpt = readMagpieWebSearchOpt();
+    if (wsOpt === false) return 'off';
+    return 'auto';
+  }
+
   // 直连模式引擎按凭据指纹复用（保持多轮会话粘性与冷却状态）
   const directEngines = new Map();
   function getDirectEngine(accounts, auth) {
@@ -395,6 +418,7 @@ export const MistralPoolPlugin = async (_input, options) => {
         staticAccounts: accounts,
         proOnly: opts.proOnly === true,
         poolStrategy: effectiveStrategy(),
+        webSearchMode: effectiveWebSearchMode(),
         exposeReasoning: opts.exposeReasoning === true,
         proxy: aProxyOf(auth),
       });
@@ -420,9 +444,11 @@ export const MistralPoolPlugin = async (_input, options) => {
         profileFile: files.profileFile,
         usageFile: files.usageFile,
         strategyFile: files.strategyFile,
+        webSearchModeFile: files.webSearchModeFile,
         apiKey: opts.apiKey || undefined,
         proOnly: opts.proOnly === true,
         poolStrategy: opts.poolStrategy || undefined,
+        webSearchMode: opts.webSearchMode || undefined,
         defaultStrategy: effectiveStrategy(),
         exposeReasoning: opts.exposeReasoning === true,
         proxy: aProxyOf({ metadata }),
@@ -494,6 +520,38 @@ export const MistralPoolPlugin = async (_input, options) => {
     }
   }
 
+  let lastMagpieWsOpt = null;
+  async function syncWebSearchMode(base, key, dir, inProcEng = null) {
+    const wsOpt = readMagpieWebSearchOpt();
+    const target = (opts.webSearchMode === 'always' || opts.webSearchMode === 'off' || opts.webSearchMode === 'auto')
+      ? opts.webSearchMode
+      : (typeof wsOpt === 'boolean' ? (wsOpt ? 'auto' : 'off') : null);
+    if (!target) return;
+
+    const modeFile = dir ? join(dir, 'web_search_mode.txt') : null;
+    const changed = lastMagpieWsOpt !== null && wsOpt !== null && wsOpt !== lastMagpieWsOpt;
+    const initialMigrate = lastMagpieWsOpt === null && wsOpt !== null && (!modeFile || !existsSync(modeFile));
+    if (wsOpt !== null) lastMagpieWsOpt = wsOpt;
+    if (!changed && !initialMigrate && opts.webSearchMode == null) return;
+
+    for (const eng of poolEngines.values()) {
+      try { eng.setWebSearchMode(target); } catch {}
+    }
+    if (inProcEng) {
+      try { inProcEng.setWebSearchMode(target); } catch {}
+    }
+    if (base && opts.inProcess !== true && (await pingHealth(base, 800))) {
+      try {
+        await fetch(`${base}/admin/web-search-mode`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...authHeaders(key) },
+          body: JSON.stringify({ mode: target }),
+          signal: AbortSignal.timeout(2000),
+        });
+      } catch {}
+    }
+  }
+
   function resolveRegDir(inputs) {
     return resolveProjectDir(opts, inputs) || join(homedir(), '.config', 'mistral-pool');
   }
@@ -539,6 +597,12 @@ export const MistralPoolPlugin = async (_input, options) => {
           key: 'round_robin_all',
           label: 'Pro 与 Free 全部混合轮询（含 Free 参与反代）',
           description: '开启后 Pro 与 Free 所有有效账号按请求共同轮换；关闭则仅在 Pro 全部限流冷却后由 Free 兜底',
+          default: true,
+        },
+        {
+          key: 'duckduckgo_web_search',
+          label: '模型自动联网搜索（DuckDuckGo 兜底）',
+          description: '开启后模型在提问需要实时信息、贴出公开网址或上游自带搜索不可用时，由反代自动通过 DuckDuckGo 联网检索并注入结果',
           default: true,
         },
       ],
@@ -782,6 +846,10 @@ export const MistralPoolPlugin = async (_input, options) => {
           if (!accounts.length) return {};
           if (a?.metadata?.proxy) setChatProxy(a.metadata.proxy);
           const eng = getDirectEngine(accounts, a);
+          const wsOpt = readMagpieWebSearchOpt();
+          if (typeof wsOpt === 'boolean' && opts.webSearchMode == null) {
+            try { eng.setWebSearchMode(wsOpt ? 'auto' : 'off'); } catch {}
+          }
           return {
             baseURL: `${DIRECT_VIRTUAL_BASE}/v1`,
             apiKey: 'mistral-direct',
@@ -806,12 +874,17 @@ export const MistralPoolPlugin = async (_input, options) => {
         const base = normalizeBase(a?.metadata?.baseURL);
         const key = typeof a?.key === 'string' ? a.key.trim() : '';
         const dir = resolveProjectDir(opts, a?.metadata);
-        const spawnOpts = { ...opts, poolStrategy: opts.poolStrategy || effectiveStrategy() };
+        const spawnOpts = {
+          ...opts,
+          poolStrategy: opts.poolStrategy || effectiveStrategy(),
+          webSearchMode: opts.webSearchMode || effectiveWebSearchMode(),
+        };
         const up = opts.inProcess === true ? false : await ensureUp(base, dir, opts.autoStart !== false, spawnOpts, key);
         if (opts.inProcess === true || (!up && opts.fallbackInProcess !== false)) {
           const eng = getInProcessPoolEngine(dir, a?.metadata);
           if (eng) {
             await syncPoolStrategy(null, key, dir, eng);
+            await syncWebSearchMode(null, key, dir, eng);
             return {
               baseURL: `${DIRECT_VIRTUAL_BASE}/v1`,
               apiKey: key || eng.getApiKey() || 'mistral-pool-inprocess',
@@ -843,6 +916,7 @@ export const MistralPoolPlugin = async (_input, options) => {
           }
         }
         await syncPoolStrategy(base, key, dir, null);
+        await syncWebSearchMode(base, key, dir, null);
         const isConnErr = (e) => {
           const s = `${e?.code || ''} ${e?.cause?.code || ''} ${e?.message || ''}`;
           return /ECONNREFUSED|ConnectionRefused|Unable to connect|ECONNRESET|socket hang up|fetch failed/i.test(s);

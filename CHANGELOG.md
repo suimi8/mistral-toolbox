@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.6.1] - 2026-12-05
+
+### 新增
+
+- **让模型本体直接具备 DuckDuckGo 自主联网搜索与网页阅读能力（不依赖外部 MCP 客户端）**：
+  - **第一层（意图/网址自动预检，`src/web-tools.mjs` / `src/pool-engine.mjs`）**：对普通 `/v1/chat/completions` 请求（默认 `webSearchMode = 'auto'`），自动识别需要联网/实时信息的提问（含 `shouldAutoWebSearch` + `buildSearchQuery` 清洗，同时自动跳过本地代码排查提问避免误伤）以及用户粘贴的公开 URL（`extractPublicUrls`），通过 DuckDuckGo 搜索及抓页后将权威实时上下文注入上游首轮。
+  - **第二层（上游 `unified_search` 失败流前拦截容灾，`src/tools-bridge.mjs` / `src/pool-engine.mjs`）**：针对 Mistral Le Chat 网页端 `unified_search` 返回 `"No searchable corpora are available this turn."` 导致模型回答“搜索源均未连接”的问题，在 `makeCollector()` 实时捕获失败检索词并在首个可见正文送达客户端之前静默中止首流、改用 DuckDuckGo 检索结果自动续写/重放并流式返回真实引用回答。
+  - **三档模式控制与开关（`index.mjs` / `src/panel-html.mjs` / `src/proxy-server.mjs`）**：Magpie 凭据卡片新增「模型自动联网搜索（DuckDuckGo 兜底）」开关（`duckduckgo_web_search`），Web 控制台 `/panel` 顶部新增 **「联网：自动 / 总是 / 关闭」** 热切换（持久化至 `web_search_mode.txt`，并暴露 `GET/POST /admin/web-search-mode`）；单请求也支持传 `web_search: false` 或 `web_search: true` 覆盖。
+
 ## [1.6.0] - 2026-12-05
 
 ### 新增

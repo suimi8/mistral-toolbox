@@ -45,7 +45,7 @@
 ### 1. 安装插件到 Magpie
 
 **方式 A（推荐）：从 GitHub Releases 下载成品包直接安装**
-1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-1.6.0.zip`（或 `.tgz`）。
+1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-1.6.1.zip`（或 `.tgz`）。
 2. 解压后执行：
    ```sh
    magpie plugin add ./magpie-provider-mistral-pool
@@ -153,6 +153,7 @@ node magpie-plugin/src/local-fs-mcp.mjs --root D:\Downloads\Dia
 | `accountsFile` | 自动探测 | 显式指定 `accounts.json` 路径 |
 | `proOnly` | `false` | 设为 `true` 则只加载 Pro 账号；默认 `false` 加载全部 Pro 与 Free |
 | `poolStrategy` | 由 UI 开关控制（默认 `round-robin`） | 显式固定为 `'round-robin'` 或 `'pro-first'` |
+| `webSearchMode` | `'auto'`（可由 UI/卡片控制） | 模型自主 DuckDuckGo 联网模式：`'auto'`（智能预检+上游失败拦截）/ `'always'` / `'off'` |
 | `clientProfile` | `'desktop'` | `'desktop'`（默认，附带 `LeChat-Desktop/1.6.0` UA 标记）或 `'web'` |
 | `fsRoots` | 无 | 可选：限制内置 `fs_*` 本地文件 MCP 允许访问的目录（逗号/分号分隔或设 `MISTRAL_FS_ROOTS`） |
 | `proxy` | 无 | 可选 HTTP 出口代理，如 `http://127.0.0.1:7897` |
@@ -194,6 +195,7 @@ node magpie-plugin/src/local-fs-mcp.mjs --root D:\Downloads\Dia
 | `/admin/balances/prune` · `/admin/balances/prune-low` | `POST` | 联网复核余额并安全清空零余额或低额度账号（自动生成 `.before-prune.bak` 备份并热重载池） |
 | `/admin/accounts/delete` | `POST` | 按 `emails` 列表显式删除指定账号（自动备份 `.before-prune.bak` 并热重载池） |
 | `/admin/strategy` | `GET` / `POST` | 查询或热切换调度策略（`round-robin` / `pro-first`） |
+| `/admin/web-search-mode` | `GET` / `POST` | 查询或热切换模型 DuckDuckGo 自动联网模式（`auto` / `always` / `off`，写入 `web_search_mode.txt`） |
 | `/admin/tokens` · `/admin/tokens/test` | `GET` / `POST` | 读写 `feimao_tokens.txt` 并探测 Token 与游客接口 |
 | `/admin/cards` | `GET` / `POST` | 读写 `cards.txt` 并统计可用未绑定卡数量 |
 | `/admin/register` · `/admin/register/:id` | `GET` / `POST` | 启动异步/同步注册或已有 Free 升级任务，轮询实时进度与日志 |

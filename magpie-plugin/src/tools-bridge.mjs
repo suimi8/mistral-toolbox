@@ -897,6 +897,7 @@ export function makeCollector() {
   let assistantId = null;
   let lastReasonLen = 0;
   let reasoningFull = '';
+  const failedSearchQueries = [];
   return {
     onEvent(ev) {
       if (!ev || ev.type !== 'message') return '';
@@ -906,6 +907,7 @@ export function makeCollector() {
         if (p.op === 'replace' && p.path === '/') {
           s.raw = p.value;
           if (p.value?.role === 'assistant') { s.role = 'assistant'; s.status = p.value.generationStatus; status = s.status; }
+          if (Array.isArray(p.value?.contentChunks)) s.chunksArr = p.value.contentChunks;
         } else if (p.op === 'replace' && p.path === '/generationStatus') {
           s.status = p.value;
           status = p.value;
@@ -940,6 +942,18 @@ export function makeCollector() {
         }
       }
       if (s.role !== 'assistant') return '';
+      for (const c of s.chunksArr || []) {
+        if (!c || c.type !== 'tool_call') continue;
+        const isSearchCall = c.name === 'search' || c.name === 'web_search' || c.integration?.name === 'unified_search';
+        if (!isSearchCall || typeof c.publicResult !== 'string') continue;
+        if (!/No searchable corpora|"results"\s*:\s*\[\s*\]/i.test(c.publicResult)) continue;
+        let q = '';
+        try {
+          const parsedArgs = typeof c.publicArguments === 'string' ? JSON.parse(c.publicArguments) : c.publicArguments;
+          q = String(parsedArgs?.query ?? parsedArgs?.q ?? '').trim();
+        } catch {}
+        if (q && !failedSearchQueries.includes(q)) failedSearchQueries.push(q);
+      }
       const text = s.plain && !s.chunksArr?.length
         ? s.plain
         : extractVisibleText({ content: s.plain, contentChunks: s.chunksArr });
@@ -968,6 +982,7 @@ export function makeCollector() {
     get reasoningFull() { return reasoningFull; },
     get status() { return status; },
     get assistantId() { return assistantId; },
+    get failedSearchQueries() { return failedSearchQueries.slice(); },
   };
 }
 

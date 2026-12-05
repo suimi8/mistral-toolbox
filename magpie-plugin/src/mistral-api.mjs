@@ -453,6 +453,7 @@ export async function sendChat(cookie, {
   let acc = '';
   let sawChunk = false;
   const feedLine = (line) => {
+    if (signal?.aborted) return;
     const ev = parseStreamLine(line);
     if (ev && onDelta) onDelta(ev);
   };

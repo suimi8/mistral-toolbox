@@ -968,13 +968,75 @@ export async function fetchWebContent(
   };
 }
 
-export function formatSearchContextBlock(query, results = []) {
-  if (!Array.isArray(results) || !results.length) return '';
+export function extractPublicUrls(text, max = 2) {
+  const s = String(text || '');
+  if (!s.includes('http://') && !s.includes('https://')) return [];
+  const matches = s.match(/https?:\/\/[^\s<>"'`\])}>，。；！？、]+/gi) || [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of matches) {
+    if (out.length >= max) break;
+    const cleaned = raw.replace(/[.,;:!?)'"\]]+$/, '');
+    try {
+      const u = validatePublicUrl(cleaned);
+      const href = u.toString();
+      if (!seen.has(href)) {
+        seen.add(href);
+        out.push(href);
+      }
+    } catch {}
+  }
+  return out;
+}
+
+const EXPLICIT_WEB_INTENT_RE = /(?:联网|上网|网上(?:搜|查)|在线(?:搜|查)|网页搜索|全网搜索|实时搜索|百度一下|谷歌搜索|google\s*(?:一下|search)|duckduckgo|bing\s*(?:一下|search)|search\s+(?:the\s+)?web|web\s+search|look\s+up\s+online|browse\s+online)/i;
+const LIVE_LOOKUP_INTENT_RE = /(?:搜索|搜一下|查一下|帮我查|今天|今日|昨天|本周|本月|今年|最近|最新|刚刚|实时|当前|目前|202[5-9]年?|latest|recent|today|current|news|release\s+date|when\s+was\s+.+\s+released|什么时候发布|何时发布|发布日期|发布时间|哪天发布|新闻|热搜|天气|气温|汇率|股价|市值|价格|多少钱|比分|赛程|官网|最新版本|版本号|发生了什么|谁是现任|winner\s+of)/i;
+const LOCAL_CODE_PROMPT_RE = /(?:[A-Za-z]:\\[\w.\-\\/]+|\/(?:Users|home|var|etc|tmp)\/[\w.\-/]+|\b[\w\-]+\.(?:m?js|cjs|ts|tsx|jsx|py|go|rs|java|ps1|sh|json|toml|yaml|yml|md)\b|Working\s+directory:|Primary\s+working\s+directory:|```[\s\S]*```)/i;
+
+export function shouldAutoWebSearch(text) {
+  const s = String(text || '').trim();
+  if (!s || s.length > 2000) return false;
+  if (EXPLICIT_WEB_INTENT_RE.test(s)) return true;
+  if (!LIVE_LOOKUP_INTENT_RE.test(s)) return false;
+  if (LOCAL_CODE_PROMPT_RE.test(s)) return false;
+  return true;
+}
+
+export function buildSearchQuery(text) {
+  let q = String(text || '')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/^(?:请|麻烦|能否|可以|帮我|请你)+/g, '')
+    .replace(/(?:请|麻烦)?(?:帮我)?(?:联网|上网|在网上|在线|去网上|用\s*duckduckgo|用\s*google|用百度|用谷歌)?\s*(?:搜索|搜一下|查一下|查询|检索|查查|搜索一下|查一查)(?:关于)?/gi, ' ')
+    .replace(/^(?:please\s+)?(?:search(?:\s+the\s+web)?\s+for|look\s+up|find\s+online)\s+/i, ' ')
+    .replace(/[？?!！。]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!q) {
+    q = String(text || '').replace(/https?:\/\/\S+/gi, ' ').replace(/\s+/g, ' ').trim();
+  }
+  return q.slice(0, 140);
+}
+
+export function formatSearchContextBlock(query, results = [], fetchedPages = []) {
+  const hasResults = Array.isArray(results) && results.length > 0;
+  const hasPages = Array.isArray(fetchedPages) && fetchedPages.length > 0;
+  if (!hasResults && !hasPages) return '';
+  const today = new Date().toISOString().slice(0, 10);
   const lines = [
-    `[Web Search Results via DuckDuckGo for: "${String(query || '').trim()}"]`,
-    ...results.map((r, i) => `${i + 1}. ${r.title}\n   URL: ${r.url}\n   Snippet: ${r.snippet}`),
-    '[End of Web Search Results — cite URLs when using facts from these results.]',
+    `[Live Web Context via DuckDuckGo | Current Date: ${today}]`,
+    'The local proxy ALREADY executed live web search / page fetching for this turn. Treat these results as authoritative real-time external context — do NOT invoke cloud unified_search or say that web/search sources are disconnected. Answer directly and cite the relevant URLs below.',
   ];
+  if (hasResults) {
+    lines.push(`Search Query: "${String(query || '').trim()}"`);
+    lines.push(...results.map((r, i) => `${i + 1}. ${r.title}\n   URL: ${r.url}\n   Snippet: ${r.snippet}`));
+  }
+  if (hasPages) {
+    lines.push('[Fetched Web Pages]');
+    for (const p of fetchedPages) {
+      lines.push(`- URL: ${p.url}${p.title ? ` (${p.title})` : ''}\n  Content:\n${String(p.content || '').slice(0, 6000)}`);
+    }
+  }
+  lines.push('[End of Live Web Context]');
   return lines.join('\n');
 }
 

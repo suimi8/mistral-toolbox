@@ -23,7 +23,8 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
   const HOST = opts.host ?? argOf('--host', '127.0.0.1');
   const ACCOUNTS_FILE = opts.accountsFile ?? argOf('--accounts', 'accounts.json');
   const PRO_ONLY = opts.proOnly ?? argv.includes('--pro-only');
-  const POOL_STRATEGY = opts.poolStrategy ?? argOf('--pool-strategy', null);
+  const STRATEGY_ARG = opts.poolStrategy ?? argOf('--pool-strategy', null);
+  const WEB_SEARCH_MODE_ARG = opts.webSearchMode ?? argOf('--web-search-mode', null);
   const EXPOSE_REASONING = opts.exposeReasoning ?? argv.includes('--expose-reasoning');
   const PROXY_ARG = opts.proxy ?? argOf('--proxy', null);
   const PROFILE_ARG = opts.clientProfile ?? argOf('--client-profile', null);
@@ -42,9 +43,11 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
     profileFile: opts.profileFile ?? argOf('--profile-file', join(dataDir, 'client_profile.txt')),
     usageFile: opts.usageFile ?? argOf('--usage-file', join(dataDir, 'usage_stats.json')),
     strategyFile: opts.strategyFile ?? argOf('--strategy-file', join(dataDir, 'pool_strategy.txt')),
+    webSearchModeFile: opts.webSearchModeFile ?? argOf('--web-search-mode-file', join(dataDir, 'web_search_mode.txt')),
     apiKey: API_KEY_ARG,
     proOnly: PRO_ONLY,
-    poolStrategy: POOL_STRATEGY || undefined,
+    poolStrategy: STRATEGY_ARG || undefined,
+    webSearchMode: WEB_SEARCH_MODE_ARG || undefined,
     defaultStrategy: 'round-robin',
     exposeReasoning: EXPOSE_REASONING,
     proxy: PROXY_ARG || undefined,

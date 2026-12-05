@@ -15,7 +15,7 @@ import { executeLocalFsTool, LOCAL_FS_TOOL_DEFS } from './local-fs-tools.mjs';
 import { executeWebTool, WEB_TOOL_DEFS } from './web-tools.mjs';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
-export const MCP_SERVER_INFO = { name: 'mistral-pool-local-fs', version: '1.6.0' };
+export const MCP_SERVER_INFO = { name: 'mistral-pool-local-fs', version: '1.6.1' };
 
 const ALL_TOOL_DEFS = [...LOCAL_FS_TOOL_DEFS, ...WEB_TOOL_DEFS];
 const WEB_TOOL_NAMES = new Set(WEB_TOOL_DEFS.map((t) => t.name));

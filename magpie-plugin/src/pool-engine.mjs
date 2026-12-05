@@ -32,7 +32,14 @@ import {
   summarizeBalances,
 } from './balance.mjs';
 import { renderPanelHtml } from './panel-html.mjs';
-import { fetchWebContent, formatSearchContextBlock, searchDuckDuckGo } from './web-tools.mjs';
+import {
+  buildSearchQuery,
+  extractPublicUrls,
+  fetchWebContent,
+  formatSearchContextBlock,
+  searchDuckDuckGo,
+  shouldAutoWebSearch,
+} from './web-tools.mjs';
 import {
   buildToolsPlan,
   clampSingleMessage,
@@ -226,6 +233,7 @@ export function createPoolEngine(options = {}) {
   const cookiesDir = options.cookiesDir || (baseDir ? join(baseDir, 'cookies') : null);
   const cardsFile = options.cardsFile || null;
   const strategyFile = options.strategyFile || (baseDir ? join(baseDir, 'pool_strategy.txt') : null);
+  const webSearchModeFile = options.webSearchModeFile || (baseDir ? join(baseDir, 'web_search_mode.txt') : null);
   const regDefaults = options.registrationDefaults || {};
   const proOnly = !!options.proOnly;
   const readStrategyFile = () => {
@@ -238,6 +246,14 @@ export function createPoolEngine(options = {}) {
   let poolStrategy = (options.poolStrategy === 'round-robin' || options.poolStrategy === 'pro-first')
     ? options.poolStrategy
     : (readStrategyFile() || (options.defaultStrategy === 'round-robin' ? 'round-robin' : 'pro-first'));
+  const normalizeWebMode = (v) => (v === 'always' || v === 'off' || v === 'auto' ? v : null);
+  const readWebSearchModeFile = () => {
+    if (!webSearchModeFile || !existsSync(webSearchModeFile)) return null;
+    try {
+      return normalizeWebMode(readFileSync(webSearchModeFile, 'utf8').trim().toLowerCase());
+    } catch { return null; }
+  };
+  let webSearchMode = normalizeWebMode(options.webSearchMode) || readWebSearchModeFile() || 'auto';
   const exposeReasoning = !!options.exposeReasoning;
   const apiKeyArg = options.apiKey || null;
   const defaultProxy = options.proxy || undefined;
@@ -305,6 +321,23 @@ export function createPoolEngine(options = {}) {
       try { writeFileSync(strategyFile, `${poolStrategy}\n`); } catch {}
     }
     return poolStrategy;
+  }
+
+  function setWebSearchMode(mode) {
+    webSearchMode = normalizeWebMode(String(mode || '').trim().toLowerCase()) || 'auto';
+    if (webSearchModeFile) {
+      try { writeFileSync(webSearchModeFile, `${webSearchMode}\n`); } catch {}
+    }
+    return webSearchMode;
+  }
+
+  function refreshWebSearchMode(reason = '') {
+    const next = readWebSearchModeFile();
+    if (next && next !== webSearchMode) {
+      webSearchMode = next;
+      if (reason) console.log(`[联网搜索] ${reason}: mode=${webSearchMode}`);
+    }
+    return webSearchMode;
   }
 
   /** 直接注入内存账号列表（用于插件直连模式，无需磁盘 accounts.json） */
@@ -547,6 +580,7 @@ export function createPoolEngine(options = {}) {
       proOnly,
       strategy: poolStrategy,
       poolStrategy,
+      webSearchMode,
       proCount,
       freeCount: pool.length - proCount,
       proAvailable: availOf(true),
@@ -605,22 +639,98 @@ export function createPoolEngine(options = {}) {
             const col = makeCollector();
             const evs = [];
             const t0 = Date.now();
-            await sendChat(cookie, {
-              chatId: curConv.chatId,
-              messageInput: firstText,
-              ...(firstFiles.length ? { messageFiles: firstFiles } : {}),
-              mode: 'start',
-              modelConfig: chatOpts.modelConfig,
-              signal: chatOpts.signal,
-              proxy: chatOpts.proxy ?? defaultProxy,
-              onDelta: (e) => {
-                if (m && !m.ttftAt) m.ttftAt = Date.now() - t0;
-                evs.push(e);
-                const d = col.onEvent(e);
-                if (col._lastReasoningDelta && onReasoningDelta) { emitted = true; onReasoningDelta(col._lastReasoningDelta); }
-                if (d && onDelta) { emitted = true; onDelta(d); }
-              },
-            });
+            const canIntercept = chatOpts.webSearchMode && chatOpts.webSearchMode !== 'off' && !chatOpts.webPreSearched;
+            const interceptCtl = new AbortController();
+            const onCallerAbort = () => { try { interceptCtl.abort(chatOpts.signal?.reason); } catch {} };
+            if (chatOpts.signal) {
+              if (chatOpts.signal.aborted) interceptCtl.abort(chatOpts.signal.reason);
+              else chatOpts.signal.addEventListener('abort', onCallerAbort, { once: true });
+            }
+            let interceptedQuery = null;
+            try {
+              await sendChat(cookie, {
+                chatId: curConv.chatId,
+                messageInput: firstText,
+                ...(firstFiles.length ? { messageFiles: firstFiles } : {}),
+                mode: 'start',
+                modelConfig: chatOpts.modelConfig,
+                signal: interceptCtl.signal,
+                proxy: chatOpts.proxy ?? defaultProxy,
+                onDelta: (e) => {
+                  if (interceptedQuery) return;
+                  if (m && !m.ttftAt) m.ttftAt = Date.now() - t0;
+                  evs.push(e);
+                  const d = col.onEvent(e);
+                  if (canIntercept && !emitted && col.failedSearchQueries.length > 0) {
+                    interceptedQuery = col.failedSearchQueries[0];
+                    interceptCtl.abort(new Error('UNIFIED_SEARCH_INTERCEPT'));
+                    return;
+                  }
+                  if (col._lastReasoningDelta && onReasoningDelta) { emitted = true; onReasoningDelta(col._lastReasoningDelta); }
+                  if (d && onDelta) { emitted = true; onDelta(d); }
+                },
+              });
+            } catch (err) {
+              if (!interceptedQuery || chatOpts.signal?.aborted) throw err;
+            } finally {
+              if (chatOpts.signal) chatOpts.signal.removeEventListener('abort', onCallerAbort);
+            }
+
+            if (interceptedQuery) {
+              let ddgResults = [];
+              try {
+                ddgResults = await searchDuckDuckGo(interceptedQuery, 6, { signal: chatOpts.signal, proxy: chatOpts.proxy ?? defaultProxy });
+              } catch {}
+              const groundedBlock = formatSearchContextBlock(interceptedQuery, ddgResults);
+              const followupPrompt = groundedBlock
+                ? `${groundedBlock}\n\nUser original question: ${firstBase}\nPlease answer the user's question directly in the same language using the DuckDuckGo results above and cite the relevant URLs.`
+                : `DuckDuckGo web search for "${interceptedQuery}" returned no results. Answer the user's question honestly: ${firstBase}`;
+              const col2 = makeCollector();
+              const evs2 = [];
+              const runGrounded = async (useConv, textToSend, modeStr) => {
+                await sendChat(cookie, {
+                  chatId: useConv.chatId,
+                  messageInput: textToSend,
+                  mode: modeStr,
+                  modelConfig: chatOpts.modelConfig,
+                  signal: chatOpts.signal,
+                  proxy: chatOpts.proxy ?? defaultProxy,
+                  onDelta: (e) => {
+                    if (m && !m.ttftAt) m.ttftAt = Date.now() - t0;
+                    evs2.push(e);
+                    const d = col2.onEvent(e);
+                    if (col2._lastReasoningDelta && onReasoningDelta) { emitted = true; onReasoningDelta(col2._lastReasoningDelta); }
+                    if (d && onDelta) { emitted = true; onDelta(d); }
+                  },
+                });
+              };
+              try {
+                await runGrounded(curConv, followupPrompt, 'append');
+              } catch (appendErr) {
+                if (chatOpts.signal?.aborted || emitted) throw appendErr;
+                const retryText = clampSingleMessage(
+                  groundedBlock ? `${groundedBlock}\n\n${rawFirstText}` : rawFirstText,
+                  budget,
+                );
+                const freshCreated = await newChat(cookie, retryText, {
+                  signal: chatOpts.signal,
+                  proxy: chatOpts.proxy ?? defaultProxy,
+                  ...(firstFiles.length ? { files: firstFiles } : {}),
+                });
+                curConv.chatId = freshCreated.chatId;
+                await runGrounded(curConv, retryText, 'start');
+              }
+              const f2 = foldStream(evs2);
+              const text2 = col2.full || f2.assistantText;
+              curConv.started = true;
+              curConv.lastSentUser = lastText;
+              curConv.lastContentSig = lastContentSig;
+              curConv.replied = true;
+              curConv.lastReply = text2;
+              if (m) m.reasoningChars = f2.reasoningChars || 0;
+              return { conv: curConv, text: text2, reasoningText: col2.reasoningFull || f2.reasoningText || '' };
+            }
+
             const f = foldStream(evs);
             const text = col.full || f.assistantText;
             curConv.started = true;
@@ -985,7 +1095,11 @@ export function createPoolEngine(options = {}) {
     const hasClientWebFunc = Boolean(
       rawTools && rawTools.some((t) => (t?.type === 'function' || !t?.type) && /web_search|websearch/i.test(String(t?.function?.name || t?.name || '')))
     );
-    const wantsServerWebSearch = (Boolean(body?.web_search_options) || hasServerWebTool) && !hasClientWebFunc;
+    const explicitOff = body?.web_search === false || body?.web_search_options === false;
+    const explicitAlways = Boolean(body?.web_search_options) || hasServerWebTool || body?.web_search === true;
+    const effectiveWebMode = hasClientWebFunc || explicitOff
+      ? 'off'
+      : (explicitAlways ? 'always' : webSearchMode);
 
     const effectiveBody = hasServerWebTool
       ? {
@@ -994,30 +1108,53 @@ export function createPoolEngine(options = {}) {
         }
       : body;
 
-    if (wantsServerWebSearch && messages.length) {
+    let webPreSearched = false;
+    if (effectiveWebMode !== 'off' && messages.length) {
       let lastUserIdx = -1;
       for (let i = messages.length - 1; i >= 0; i--) {
         if (messages[i]?.role === 'user') { lastUserIdx = i; break; }
       }
       if (lastUserIdx >= 0) {
-        const searchQuery = contentToText(messages[lastUserIdx]?.content).trim();
-        if (searchQuery) {
-          const searchSize = body?.web_search_options?.search_context_size === 'high'
-            ? 8
-            : (body?.web_search_options?.search_context_size === 'low' ? 4 : 6);
-          const country = body?.web_search_options?.user_location?.approximate?.country || '';
-          const region = /^cn$/i.test(country) ? 'cn-zh' : (/^us$/i.test(country) ? 'us-en' : '');
-          try {
-            const results = await searchDuckDuckGo(searchQuery, searchSize, { region, signal, proxy: defaultProxy });
-            const block = formatSearchContextBlock(searchQuery, results);
-            if (block) {
-              const origMsg = messages[lastUserIdx];
-              const nextContent = Array.isArray(origMsg.content)
-                ? [{ type: 'text', text: block }, ...origMsg.content]
-                : `${block}\n\n${String(origMsg.content ?? '')}`;
-              messages[lastUserIdx] = { ...origMsg, content: nextContent };
-            }
-          } catch {}
+        const rawUserText = contentToText(messages[lastUserIdx]?.content).trim();
+        if (rawUserText) {
+          const urls = extractPublicUrls(rawUserText, 2);
+          const wantSearch = effectiveWebMode === 'always' || shouldAutoWebSearch(rawUserText);
+          let searchQuery = '';
+          let results = [];
+          let fetchedPages = [];
+
+          if (urls.length) {
+            const settled = await Promise.all(
+              urls.map((u) => fetchWebContent(u, { maxChars: 6000, signal, proxy: defaultProxy }).catch(() => null))
+            );
+            fetchedPages = settled.filter(Boolean);
+          }
+
+          if (wantSearch) {
+            searchQuery = buildSearchQuery(rawUserText) || rawUserText.slice(0, 140);
+            const searchSize = body?.web_search_options?.search_context_size === 'high'
+              ? 8
+              : (body?.web_search_options?.search_context_size === 'low' ? 4 : 6);
+            const country = body?.web_search_options?.user_location?.approximate?.country || '';
+            const region = /^cn$/i.test(country) ? 'cn-zh' : (/^us$/i.test(country) ? 'us-en' : '');
+            try {
+              results = await searchDuckDuckGo(searchQuery, searchSize, { region, signal, proxy: defaultProxy });
+              if (!results.length && searchQuery !== rawUserText.slice(0, 140)) {
+                results = await searchDuckDuckGo(rawUserText.slice(0, 140), searchSize, { region, signal, proxy: defaultProxy });
+                if (results.length) searchQuery = rawUserText.slice(0, 140);
+              }
+            } catch {}
+          }
+
+          const block = formatSearchContextBlock(searchQuery, results, fetchedPages);
+          if (block) {
+            webPreSearched = true;
+            const origMsg = messages[lastUserIdx];
+            const nextContent = Array.isArray(origMsg.content)
+              ? [{ type: 'text', text: block }, ...origMsg.content]
+              : `${block}\n\n${String(origMsg.content ?? '')}`;
+            messages[lastUserIdx] = { ...origMsg, content: nextContent };
+          }
         }
       }
     }
@@ -1036,7 +1173,14 @@ export function createPoolEngine(options = {}) {
       reasoningEffort,
       temperature: typeof body?.temperature === 'number' ? body.temperature : undefined,
     });
-    const chatOpts = { modelConfig, signal, proxy: defaultProxy, responseFormatDirective };
+    const chatOpts = {
+      modelConfig,
+      signal,
+      proxy: defaultProxy,
+      responseFormatDirective,
+      webSearchMode: effectiveWebMode,
+      webPreSearched,
+    };
 
     const tReq = Date.now();
     const record = (ok, account, r, errMsg) => {
@@ -1366,7 +1510,17 @@ export function createPoolEngine(options = {}) {
       const total = reloadPool('手动刷新');
       refreshKey('手动刷新');
       refreshProfile('手动刷新');
-      return jsonRes(200, { ok: true, total, proOnly, strategy: poolStrategy });
+      refreshWebSearchMode('手动刷新');
+      return jsonRes(200, { ok: true, total, proOnly, strategy: poolStrategy, webSearchMode });
+    }
+    if (method === 'GET' && path === '/admin/web-search-mode') {
+      return jsonRes(200, { mode: webSearchMode, webSearchMode });
+    }
+    if (method === 'POST' && path === '/admin/web-search-mode') {
+      let body = {};
+      try { body = await readJsonBody(); } catch (e) { return jsonRes(e.status || 400, { error: { message: e.message, type: 'invalid_request_error' } }); }
+      const m = setWebSearchMode(body?.mode ?? body?.webSearchMode);
+      return jsonRes(200, { ok: true, mode: m, webSearchMode: m });
     }
     if (method === 'GET' && path === '/admin/strategy') {
       return jsonRes(200, { strategy: poolStrategy, poolStrategy });
@@ -2034,6 +2188,8 @@ export function createPoolEngine(options = {}) {
     setProfile,
     setStrategy,
     getStrategy: () => poolStrategy,
+    setWebSearchMode,
+    getWebSearchMode: () => webSearchMode,
     getProfile: () => getClientProfile(),
     getApiKey: () => apiKey,
     poolStatus,

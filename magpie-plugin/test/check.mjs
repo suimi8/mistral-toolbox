@@ -36,14 +36,17 @@ import { createMcpHttpHandler, handleMcpJsonRpc } from '../src/local-fs-mcp.mjs'
 import { executeLocalFsTool } from '../src/local-fs-tools.mjs';
 import { clearUploadCache, foldStream, sendChat, setRequestTransport, setUpstreamOrigin } from '../src/mistral-api.mjs';
 import {
+  buildSearchQuery,
   clearWebCaches,
   decodeHtmlEntities,
+  extractPublicUrls,
   fetchWebContent,
   parseDuckDuckGoHtml,
   parseDuckDuckGoInstantAnswer,
   parseDuckDuckGoLite,
   searchDuckDuckGo,
   setWebTransport,
+  shouldAutoWebSearch,
 } from '../src/web-tools.mjs';
 import { createPoolEngine } from '../src/pool-engine.mjs';
 import {
@@ -2800,7 +2803,7 @@ await test('DuckDuckGo HTML/Lite/API 级联解析、SSRF 防护、MCP 联网工�
       assert.equal(rSrv.status, 200);
       const jSrv = await rSrv.json();
       assert.equal(jSrv.choices[0].message.content, 'Grounded via DDG.');
-      assert.ok(seenUpstreamPrompts[0].includes('[Web Search Results via DuckDuckGo'));
+      assert.ok(seenUpstreamPrompts[0].includes('[Live Web Context via DuckDuckGo'));
       assert.ok(seenUpstreamPrompts[0].includes('https://mistral.ai/news'));
 
       // 客户端传入 web_search function tool 时：无法联网拒答自动催促并还原为 tool_calls
@@ -2828,6 +2831,171 @@ await test('DuckDuckGo HTML/Lite/API 级联解析、SSRF 防护、MCP 联网工�
       setRequestTransport(null);
     }
   } finally {
+    setWebTransport(null);
+    clearWebCaches();
+  }
+});
+
+// ---------- 31. 模型自主 DuckDuckGo 联网（意图/网址自动预检 + 上游 unified_search 失败拦截容灾 + 三档模式切换） ----------
+await test('模型自主联网：普通对话自动触发 DuckDuckGo/URL 抓取、编码提问不误伤、拦截 unified_search 失败并三档切换', async () => {
+  clearWebCaches();
+
+  // 1) shouldAutoWebSearch / buildSearchQuery / extractPublicUrls 启发式验证
+  assert.equal(shouldAutoWebSearch('帮我联网搜索一下 Mistral Large 4 是什么时候发布的？'), true);
+  assert.equal(shouldAutoWebSearch('Mistral Large 4 什么时候发布的'), true);
+  assert.equal(shouldAutoWebSearch('今天上海天气如何'), true);
+  assert.equal(shouldAutoWebSearch('请读取 d:\\Desktop\\Mistral\\index.mjs 并修复报错'), false);
+  assert.equal(shouldAutoWebSearch('帮我重构这个 TypeScript 函数 ```ts\nconst x = 1;\n```'), false);
+  assert.equal(shouldAutoWebSearch('请帮我上网查一下 index.mjs 里用到的 WebGPU API 兼容性'), true);
+
+  const cleanedQ = buildSearchQuery('请帮我联网搜索一下 Mistral Large 4 是什么时候发布的？');
+  assert.ok(cleanedQ.includes('Mistral Large 4') && !cleanedQ.startsWith('请帮我'), `cleanedQ=${cleanedQ}`);
+
+  const extractedUrls = extractPublicUrls('请帮我总结 https://example.com/article，另外别访问 http://127.0.0.1:8080/secret。');
+  assert.deepEqual(extractedUrls, ['https://example.com/article']);
+
+  const ddgHtml = '<div class="result results_links"><a class="result__a" href="https://mistral.ai/news/mistral-large-4">Mistral Large 4 Release</a><a class="result__snippet">Released on October 29, 2026.</a></div>';
+  setWebTransport(async (u) => {
+    if (u.hostname === 'html.duckduckgo.com') {
+      return { status: 200, headers: {}, text: ddgHtml, url: u.toString() };
+    }
+    if (u.toString() === 'https://example.com/article') {
+      return { status: 200, headers: { 'content-type': 'text/html' }, text: '<html><title>Example Art</title><body><p>Page body summary text.</p></body></html>', url: u.toString() };
+    }
+    return { status: 404, headers: {}, text: 'not found', url: u.toString() };
+  });
+
+  const capturedInputs = [];
+  let chatSeq = 0;
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-auto-${capturedInputs.length + 1}` } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      const reqBody = JSON.parse(opts.body);
+      capturedInputs.push({ mode: reqBody.mode, chatId: reqBody.chatId, messageInput: reqBody.messageInput });
+      chatSeq++;
+      // 第 3 次对话模拟上游 unified_search 返回 "No searchable corpora"，先发失败 tool_call 再输出拒答文本
+      if (reqBody.mode === 'start' && String(reqBody.messageInput).includes('Who won the hackathon')) {
+        return {
+          status: 200,
+          headers: {},
+          text: [
+            patchLine({ type: 'message', messageId: 'm-u', patches: [{ op: 'replace', path: '/', value: { id: 'm-u', role: 'assistant', generationStatus: 'in-progress', contentChunks: [{ type: 'tool_call', name: 'search', integration: { name: 'unified_search' }, publicArguments: '{"query":"Mistral Large 4"}', publicResult: '{"notes":["No searchable corpora are available this turn."],"results":[]}', success: true }] } }] }),
+            patchLine({ type: 'message', messageId: 'm-u', patches: [{ op: 'add', path: '/contentChunks/1', value: { type: 'text', text: '抱歉，可用搜索源均未连接，暂时无法访问公开网络。' } }] }),
+            patchLine({ type: 'message', messageId: 'm-u', patches: [{ op: 'replace', path: '/generationStatus', value: 'success' }] }),
+            '0:null\n',
+          ].join(''),
+        };
+      }
+      // 第 4 次对话模拟 Streaming 下同样触发 unified_search 失败拦截
+      if (reqBody.mode === 'start' && String(reqBody.messageInput).includes('Stream intercept case')) {
+        return {
+          status: 200,
+          headers: {},
+          text: [
+            patchLine({ type: 'message', messageId: 'm-s', patches: [{ op: 'replace', path: '/', value: { id: 'm-s', role: 'assistant', generationStatus: 'in-progress', contentChunks: [{ type: 'tool_call', name: 'search', integration: { name: 'unified_search' }, publicArguments: '{"query":"Mistral Large 4"}', publicResult: '{"notes":["No searchable corpora are available this turn."],"results":[]}', success: true }] } }] }),
+            patchLine({ type: 'message', messageId: 'm-s', patches: [{ op: 'add', path: '/contentChunks/1', value: { type: 'text', text: '不应该被输出的旧拒答文案' } }] }),
+            patchLine({ type: 'message', messageId: 'm-s', patches: [{ op: 'replace', path: '/generationStatus', value: 'success' }] }),
+            '0:null\n',
+          ].join(''),
+        };
+      }
+      if (reqBody.mode === 'append') {
+        return { status: 200, headers: {}, text: makeChatPatches({ msgId: `m-ok-${chatSeq}`, text: 'Intercepted & answered from DuckDuckGo: Oct 29, 2026.' }) };
+      }
+      return { status: 200, headers: {}, text: makeChatPatches({ msgId: `m-base-${chatSeq}`, text: 'OK answered cleanly.' }) };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const eng = createPoolEngine({ staticAccounts: [{ email: 'u@test', cookie: 'ory_session_1=x', pro: true }] });
+    assert.equal(eng.getWebSearchMode(), 'auto');
+
+    // A) 第一层：普通对话无需传 web_search_options，命中实时意图 + 网址时自动搜与抓页
+    const rAuto = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'zai-glm-5-3-flash',
+        messages: [{ role: 'user', content: '帮我联网查一下 Mistral Large 4 发布日期，并读一下 https://example.com/article' }],
+      }),
+    });
+    assert.equal(rAuto.status, 200);
+    assert.ok(capturedInputs[0].messageInput.includes('[Live Web Context via DuckDuckGo'));
+    assert.ok(capturedInputs[0].messageInput.includes('Released on October 29, 2026'));
+    assert.ok(capturedInputs[0].messageInput.includes('Page body summary text.'));
+
+    // B) 纯本地编码提问在 auto 模式下不触发联网，保留干净上下文
+    const rCode = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'zai-glm-5-3-flash',
+        messages: [{ role: 'user', content: '请检查 d:\\work\\app.mjs 的语法错误' }],
+      }),
+    });
+    assert.equal(rCode.status, 200);
+    assert.equal(capturedInputs[1].messageInput.includes('[Live Web Context via DuckDuckGo'), false);
+
+    // C) 第二层（非流式）：第一层未命中 -> 上游 unified_search 报错 -> 自动中断并用 DuckDuckGo 重写回答（绝不返回拒答）
+    const rIntercept = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'zai-glm-5-3-flash',
+        messages: [{ role: 'user', content: 'Who won the hackathon' }],
+      }),
+    });
+    assert.equal(rIntercept.status, 200);
+    const jIntercept = await rIntercept.json();
+    assert.equal(jIntercept.choices[0].message.content, 'Intercepted & answered from DuckDuckGo: Oct 29, 2026.');
+    const appendCall = capturedInputs.find((x) => x.mode === 'append');
+    assert.ok(appendCall && appendCall.messageInput.includes('Released on October 29, 2026.'));
+
+    // D) 第二层（流式 SSE）：同样绝不向客户端泄露旧拒答文案，只流式输出 grounded 结果
+    const rStream = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'zai-glm-5-3-flash',
+        stream: true,
+        messages: [{ role: 'user', content: 'Stream intercept case' }],
+      }),
+    });
+    assert.equal(rStream.status, 200);
+    const sseRaw = await rStream.text();
+    assert.equal(sseRaw.includes('不应该被输出的旧拒答文案'), false);
+    const sseText = sseRaw
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('data: ') && l !== 'data: [DONE]')
+      .map((l) => JSON.parse(l.slice(6)).choices?.[0]?.delta?.content || '')
+      .join('');
+    assert.equal(sseText, 'Intercepted & answered from DuckDuckGo: Oct 29, 2026.');
+
+    // E) /admin/web-search-mode 三档切换与 off 关闭验证
+    const rOff = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/web-search-mode', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'off' }),
+    });
+    assert.equal((await rOff.json()).mode, 'off');
+    const rGetMode = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/web-search-mode');
+    assert.equal((await rGetMode.json()).webSearchMode, 'off');
+
+    const prevCount = capturedInputs.length;
+    await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'zai-glm-5-3-flash',
+        messages: [{ role: 'user', content: '帮我联网搜索一下 Mistral' }],
+      }),
+    });
+    assert.equal(capturedInputs[prevCount].messageInput.includes('[Live Web Context via DuckDuckGo'), false);
+  } finally {
+    setRequestTransport(null);
     setWebTransport(null);
     clearWebCaches();
   }
