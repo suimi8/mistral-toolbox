@@ -12,11 +12,14 @@ import { resolve as resolvePath } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { executeLocalFsTool, LOCAL_FS_TOOL_DEFS } from './local-fs-tools.mjs';
+import { executeWebTool, WEB_TOOL_DEFS } from './web-tools.mjs';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
-export const MCP_SERVER_INFO = { name: 'mistral-pool-local-fs', version: '1.5.1' };
+export const MCP_SERVER_INFO = { name: 'mistral-pool-local-fs', version: '1.6.0' };
 
-const TOOLS_BY_NAME = new Map(LOCAL_FS_TOOL_DEFS.map((t) => [t.name, t]));
+const ALL_TOOL_DEFS = [...LOCAL_FS_TOOL_DEFS, ...WEB_TOOL_DEFS];
+const WEB_TOOL_NAMES = new Set(WEB_TOOL_DEFS.map((t) => t.name));
+const TOOLS_BY_NAME = new Map(ALL_TOOL_DEFS.map((t) => [t.name, t]));
 
 function jsonRpcResult(id, result) {
   return { jsonrpc: '2.0', id: id ?? null, result };
@@ -67,7 +70,7 @@ export async function handleMcpJsonRpc(msg, opts = {}) {
 
     case 'tools/list':
       return jsonRpcResult(id, {
-        tools: LOCAL_FS_TOOL_DEFS.map((t) => ({
+        tools: ALL_TOOL_DEFS.map((t) => ({
           name: t.name,
           description: t.description,
           inputSchema: t.inputSchema,
@@ -84,7 +87,13 @@ export async function handleMcpJsonRpc(msg, opts = {}) {
         });
       }
       try {
-        const res = await executeLocalFsTool(name, toolArgs, opts);
+        const res = WEB_TOOL_NAMES.has(name)
+          ? await executeWebTool(name, toolArgs, {
+              proxy: opts.proxy ?? 'auto',
+              allowedHosts: opts.allowedFetchHosts || [],
+              request: opts.webRequest || null,
+            })
+          : await executeLocalFsTool(name, toolArgs, opts);
         return jsonRpcResult(id, {
           content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
           isError: false,
@@ -126,7 +135,7 @@ export function createMcpHttpHandler(opts = {}) {
         version: MCP_SERVER_INFO.version,
         protocolVersion: MCP_PROTOCOL_VERSION,
         transport: 'streamable-http',
-        tools: LOCAL_FS_TOOL_DEFS.map((t) => t.name),
+        tools: ALL_TOOL_DEFS.map((t) => t.name),
       }));
       return;
     }
@@ -260,18 +269,21 @@ export function startStdioMcpServer(opts = {}, { input = process.stdin, output =
   };
 }
 
-function parseCliRoots(argv) {
+function parseCliOpts(argv) {
   const roots = [];
+  let proxy;
   for (let i = 0; i < argv.length; i++) {
     if ((argv[i] === '--root' || argv[i] === '--roots') && argv[i + 1]) {
       roots.push(argv[++i]);
+    } else if (argv[i] === '--proxy' && argv[i + 1]) {
+      proxy = argv[++i];
     }
   }
-  return roots.length ? roots : undefined;
+  return { roots: roots.length ? roots : undefined, proxy };
 }
 
 const isMain = process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const roots = parseCliRoots(process.argv.slice(2));
-  startStdioMcpServer({ roots });
+  const cliOpts = parseCliOpts(process.argv.slice(2));
+  startStdioMcpServer(cliOpts);
 }

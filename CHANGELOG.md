@@ -1,5 +1,17 @@
 # 更新日志
 
+## [1.6.0] - 2026-12-05
+
+### 新增
+
+- **零依赖 DuckDuckGo 全链路联网搜索与网页正文抓取能力**：
+  - 新增 [`src/web-tools.mjs`](magpie-plugin/src/web-tools.mjs)：
+    - **`searchDuckDuckGo`**：`html.duckduckgo.com`（POST）→ `lite.duckduckgo.com`（POST）→ `api.duckduckgo.com`（JSON Instant Answer）三级自动降级；内置粘性出口路由与 DuckDuckGo 边缘 IP + SNI 自动容灾，解决 Clash Verge TUN Fake-IP / 系统代理超时导致无法联网的问题，并带 10 分钟 LRU+TTL 缓存与并发去重。
+    - **`fetchWebContent`**：公开网页 HTML → 纯文本正文提取与标题解析，严格拦截私网/回环/元数据/字面量 `198.18.0.0/15`、禁止 HTTPS 降级重定向，并对公共域名在 Clash TUN Fake-IP 下正常放行。
+  - **MCP & 插件托管工具（`index.mjs` / `src/local-fs-mcp.mjs` / `src/proxy-server.mjs`）**：内置 MCP 与 Magpie 托管工具从 8 个扩展为 **10 个**（新增 `web_search` 与 `web_fetch`），同步支持 Magpie 托管、反代 `POST /mcp` 与 Stdio CLI。
+  - **OpenAI `web_search_options` 与工具桥增强（`src/pool-engine.mjs` / `src/tools-bridge.mjs`）**：支持 `web_search_options` / `{ type: "web_search_preview" }` 请求自动通过 DuckDuckGo 检索并注入引用上下文；拦截「无法联网 / 不能联网 / no internet access」拒答并自动催促模型调用 `web_search` / `web_fetch`；新增 `/admin/web/search` 与 `/admin/web/fetch` 端点。
+  - **命令行工具（`tools/web-search.mjs`）**：新增 `mistral-web-search`（`--count`、`--region`、`--fetch`、`--max-chars`、`--json`）。
+
 ## [1.5.1] - 2026-12-05
 
 ### 新增

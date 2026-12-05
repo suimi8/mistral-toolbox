@@ -32,6 +32,7 @@ import {
   summarizeBalances,
 } from './balance.mjs';
 import { renderPanelHtml } from './panel-html.mjs';
+import { fetchWebContent, formatSearchContextBlock, searchDuckDuckGo } from './web-tools.mjs';
 import {
   buildToolsPlan,
   clampSingleMessage,
@@ -971,13 +972,58 @@ export function createPoolEngine(options = {}) {
    * 统一处理 /v1/chat/completions（底层输出解耦，同时支持 Node ServerResponse 与 Web Response）
    */
   async function handleChatCompletion(body, sink, { signal = null } = {}) {
-    const messages = Array.isArray(body?.messages) ? body.messages : [];
+    let messages = Array.isArray(body?.messages) ? body.messages.slice() : [];
     const model = body?.model || 'mistral-large-latest';
     const stream = !!body?.stream;
     const convId = body?.conversation_id ?? body?.conversationId ?? body?.user ?? null;
     const cid = `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 24)}`;
-    const plan = buildToolsPlan(messages, body);
-    if (plan) plan.responseFormat = body?.response_format;
+
+    const rawTools = Array.isArray(body?.tools) ? body.tools : null;
+    const hasServerWebTool = Boolean(
+      rawTools && rawTools.some((t) => t && t.type !== 'function' && t.type !== 'custom' && /^web_search/i.test(String(t.type || '')))
+    );
+    const hasClientWebFunc = Boolean(
+      rawTools && rawTools.some((t) => (t?.type === 'function' || !t?.type) && /web_search|websearch/i.test(String(t?.function?.name || t?.name || '')))
+    );
+    const wantsServerWebSearch = (Boolean(body?.web_search_options) || hasServerWebTool) && !hasClientWebFunc;
+
+    const effectiveBody = hasServerWebTool
+      ? {
+          ...body,
+          tools: rawTools.filter((t) => !(t && t.type !== 'function' && t.type !== 'custom' && /^web_search/i.test(String(t.type || '')))),
+        }
+      : body;
+
+    if (wantsServerWebSearch && messages.length) {
+      let lastUserIdx = -1;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]?.role === 'user') { lastUserIdx = i; break; }
+      }
+      if (lastUserIdx >= 0) {
+        const searchQuery = contentToText(messages[lastUserIdx]?.content).trim();
+        if (searchQuery) {
+          const searchSize = body?.web_search_options?.search_context_size === 'high'
+            ? 8
+            : (body?.web_search_options?.search_context_size === 'low' ? 4 : 6);
+          const country = body?.web_search_options?.user_location?.approximate?.country || '';
+          const region = /^cn$/i.test(country) ? 'cn-zh' : (/^us$/i.test(country) ? 'us-en' : '');
+          try {
+            const results = await searchDuckDuckGo(searchQuery, searchSize, { region, signal, proxy: defaultProxy });
+            const block = formatSearchContextBlock(searchQuery, results);
+            if (block) {
+              const origMsg = messages[lastUserIdx];
+              const nextContent = Array.isArray(origMsg.content)
+                ? [{ type: 'text', text: block }, ...origMsg.content]
+                : `${block}\n\n${String(origMsg.content ?? '')}`;
+              messages[lastUserIdx] = { ...origMsg, content: nextContent };
+            }
+          } catch {}
+        }
+      }
+    }
+
+    const plan = buildToolsPlan(messages, effectiveBody);
+    if (plan) plan.responseFormat = effectiveBody?.response_format;
     const stop = normalizeStop(body?.stop);
     const maxTokens = Number(body?.max_tokens ?? body?.max_completion_tokens) || 0;
     const responseFormatDirective = formatResponseFormatDirective(body?.response_format);
@@ -1045,7 +1091,7 @@ export function createPoolEngine(options = {}) {
         };
         sink.writeHead(200, { 'content-type': 'application/json' });
         if (plan) {
-          const out = resolveToolOutput(r, body);
+          const out = resolveToolOutput(r, effectiveBody);
           const hasCalls = out.calls.length > 0;
           const constrained = hasCalls ? { text: out.content || '', finishReason: 'tool_calls' } : applyOutputConstraints(out.content || '', { stop, maxTokens });
           const message = { role: 'assistant', content: hasCalls ? (constrained.text || null) : (constrained.text || '') };
@@ -1104,7 +1150,7 @@ export function createPoolEngine(options = {}) {
 
       let finishReason = 'stop';
       if (plan) {
-        const out = resolveToolOutput(r, body);
+        const out = resolveToolOutput(r, effectiveBody);
         if (exposeReasoning && r.reasoningText) {
           sink.write(sse(completionChunk(model, { reasoning_content: r.reasoningText }, null, cid)));
         }
@@ -1276,6 +1322,42 @@ export function createPoolEngine(options = {}) {
       }
       const res = deleteAccounts(emails, { dryRun: body?.dryRun === true, backup: body?.backup !== false });
       return jsonRes(200, { ok: true, ...res });
+    }
+    if (method === 'GET' && path === '/admin/web/search') {
+      const q = String(searchParams?.get('q') ?? searchParams?.get('query') ?? '').trim();
+      if (!q) return jsonRes(400, { error: { message: '缺少 q / query 搜索关键词', type: 'invalid_request_error' } });
+      const count = searchParams?.get('count') ? Number(searchParams.get('count')) : 8;
+      const region = String(searchParams?.get('region') || '');
+      try {
+        const results = await searchDuckDuckGo(q, count, { region, proxy: defaultProxy });
+        return jsonRes(200, { ok: true, engine: 'duckduckgo', query: q, count: results.length, results });
+      } catch (e) {
+        return jsonRes(e.status || 502, { error: { message: e.message || String(e), type: 'web_search_error' } });
+      }
+    }
+    if (method === 'POST' && path === '/admin/web/search') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      const q = String(body?.query ?? body?.q ?? '').trim();
+      if (!q) return jsonRes(400, { error: { message: '缺少 query 搜索关键词', type: 'invalid_request_error' } });
+      try {
+        const results = await searchDuckDuckGo(q, body?.count ?? 8, { region: body?.region || '', proxy: defaultProxy });
+        return jsonRes(200, { ok: true, engine: 'duckduckgo', query: q, count: results.length, results });
+      } catch (e) {
+        return jsonRes(e.status || 502, { error: { message: e.message || String(e), type: 'web_search_error' } });
+      }
+    }
+    if (method === 'POST' && path === '/admin/web/fetch') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      const url = String(body?.url || '').trim();
+      if (!url) return jsonRes(400, { error: { message: '缺少 url 参数', type: 'invalid_request_error' } });
+      try {
+        const page = await fetchWebContent(url, { maxChars: body?.maxChars ?? 30000, proxy: defaultProxy });
+        return jsonRes(200, { ok: true, ...page });
+      } catch (e) {
+        return jsonRes(e.status || 502, { error: { message: e.message || String(e), type: 'web_fetch_error' } });
+      }
     }
     if (method === 'GET' && path === '/admin/usage') {
       return jsonRes(200, { estimated: true, ...usageStats() });

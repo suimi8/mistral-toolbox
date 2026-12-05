@@ -30,6 +30,7 @@ import {
   summarizeBalances,
 } from './src/balance.mjs';
 import { createMagpieFsTools } from './src/local-fs-tools.mjs';
+import { createMagpieWebTools } from './src/web-tools.mjs';
 import { setChatProxy, setClientProfile } from './src/mistral-api.mjs';
 import { cookieOf, createPoolEngine, DEFAULT_MODEL_IDS, DEFAULT_MODELS_META, normalizeCookieInput } from './src/pool-engine.mjs';
 import { batchRegister } from './src/registrar.mjs';
@@ -1383,6 +1384,7 @@ export const MistralPoolPlugin = async (_input, options) => {
         },
       },
       ...createMagpieFsTools({ roots: opts.fsRoots }),
+      ...createMagpieWebTools({ proxy: opts.proxy ?? 'auto', allowedFetchHosts: opts.allowedFetchHosts || [], request: opts._webRequest || null }),
     },
   };
 };

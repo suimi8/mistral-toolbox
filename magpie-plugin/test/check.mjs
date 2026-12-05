@@ -35,6 +35,16 @@ import {
 import { createMcpHttpHandler, handleMcpJsonRpc } from '../src/local-fs-mcp.mjs';
 import { executeLocalFsTool } from '../src/local-fs-tools.mjs';
 import { clearUploadCache, foldStream, sendChat, setRequestTransport, setUpstreamOrigin } from '../src/mistral-api.mjs';
+import {
+  clearWebCaches,
+  decodeHtmlEntities,
+  fetchWebContent,
+  parseDuckDuckGoHtml,
+  parseDuckDuckGoInstantAnswer,
+  parseDuckDuckGoLite,
+  searchDuckDuckGo,
+  setWebTransport,
+} from '../src/web-tools.mjs';
 import { createPoolEngine } from '../src/pool-engine.mjs';
 import {
   adaptNativeArgs,
@@ -1951,7 +1961,8 @@ await test('内置本地文件系统 MCP 全链路：8 个 fs_* 工具、目录�
       const rGet = await fetch(`http://127.0.0.1:${port}/mcp`);
       assert.equal(rGet.status, 200);
       const jGet = await rGet.json();
-      assert.equal(jGet.tools.length, 8);
+      assert.equal(jGet.tools.length, 10);
+      assert.ok(jGet.tools.includes('web_search') && jGet.tools.includes('web_fetch'));
 
       const rCall = await fetch(`http://127.0.0.1:${port}/mcp`, {
         method: 'POST',
@@ -1993,7 +2004,7 @@ await test('内置本地文件系统 MCP 全链路：8 个 fs_* 工具、目录�
     });
     const rpcLines = stdioOut.trim().split(/\r?\n/).map((l) => JSON.parse(l));
     assert.equal(rpcLines.length, 3);
-    assert.equal(rpcLines[1].result.tools.length, 8);
+    assert.equal(rpcLines[1].result.tools.length, 10);
     const readRes = JSON.parse(rpcLines[2].result.content[0].text);
     assert.equal(readRes.content, 'stdio-utf8-你好');
   } finally {
@@ -2609,6 +2620,216 @@ await test('低额度账号筛选排序、阈值/比例边界、/admin/balances/
   } finally {
     setRequestTransport(null);
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------- 30. DuckDuckGo 联网搜索、网页抓取 SSRF 防护、MCP 工具与 web_search_options 上下文注入 ----------
+await test('DuckDuckGo HTML/Lite/API 级联解析、SSRF 防护、MCP 联网工具与 OpenAI web_search_options 注入', async () => {
+  clearWebCaches();
+
+  // 1) HTML / Lite / Instant Answer 解析与广告过滤 & uddg 解包
+  assert.equal(decodeHtmlEntities('A &amp; B &#39;ok&#39; &#x4e2d;'), "A & B 'ok' 中");
+  const sampleHtml = [
+    '<div class="result results_links result--ad"><a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=x">Ad</a></div>',
+    '<div class="result results_links"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fmistral.ai%2Fnews">Mistral &amp; Vibe</a><a class="result__snippet">Official <b>news</b> page</a></div>',
+    '<div class="result results_links"><a href="https://example.org/doc" class="result__a">Doc Page</a><div class="result__snippet">Plain snippet</div></div>',
+  ].join('');
+  const hRes = parseDuckDuckGoHtml(sampleHtml, 5);
+  assert.equal(hRes.length, 2);
+  assert.equal(hRes[0].url, 'https://mistral.ai/news');
+  assert.equal(hRes[0].title, 'Mistral & Vibe');
+  assert.equal(hRes[0].snippet, 'Official news page');
+  assert.equal(hRes[1].url, 'https://example.org/doc');
+
+  const sampleLite = '<tr><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Flite.example.com" class="result-link">Lite Hit</a></td></tr><tr><td class="result-snippet">From lite</td></tr>';
+  const lRes = parseDuckDuckGoLite(sampleLite, 5);
+  assert.equal(lRes.length, 1);
+  assert.equal(lRes[0].url, 'https://lite.example.com');
+  assert.equal(lRes[0].snippet, 'From lite');
+
+  const apiRes = parseDuckDuckGoInstantAnswer(JSON.stringify({
+    Heading: 'Mistral AI',
+    AbstractText: 'French AI company.',
+    AbstractURL: 'https://en.wikipedia.org/wiki/Mistral_AI',
+    RelatedTopics: [{ Topics: [{ FirstURL: 'https://duckduckgo.com/Le_Chat', Text: 'Le Chat - AI assistant' }] }],
+  }), 5);
+  assert.equal(apiRes.length, 2);
+  assert.equal(apiRes[0].url, 'https://en.wikipedia.org/wiki/Mistral_AI');
+  assert.equal(apiRes[1].title, 'Le Chat');
+
+  // 2) SSRF 防护与重定向安全
+  await assert.rejects(() => fetchWebContent('http://127.0.0.1:8799/panel'), /SSRF/);
+  await assert.rejects(() => fetchWebContent('http://192.168.1.1/'), /SSRF/);
+  await assert.rejects(() => fetchWebContent('http://169.254.169.254/latest/meta-data/'), /SSRF/);
+  await assert.rejects(() => fetchWebContent('http://198.18.0.1/'), /SSRF/);
+
+  // 3) 级联降级 + 缓存 + 并发去重 + fetchWebContent 文本提取与 HTTPS 降级拦截
+  let htmlCalls = 0;
+  let liteCalls = 0;
+  let fetchCalls = 0;
+  setWebTransport(async (u, opts) => {
+    const urlStr = u.toString();
+    if (u.hostname === 'html.duckduckgo.com') {
+      htmlCalls++;
+      if (String(opts.body || '').includes('fallback_lite')) {
+        return { status: 202, headers: {}, text: '<html>anomaly</html>', url: urlStr };
+      }
+      return { status: 200, headers: {}, text: sampleHtml, url: urlStr };
+    }
+    if (u.hostname === 'lite.duckduckgo.com') {
+      liteCalls++;
+      return { status: 200, headers: {}, text: sampleLite, url: urlStr };
+    }
+    if (urlStr === 'https://example.com/downgrade') {
+      return { status: 302, headers: { location: 'http://example.com/plain' }, text: '', url: urlStr };
+    }
+    if (urlStr === 'https://example.com/article') {
+      fetchCalls++;
+      return {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        text: '<html><head><title>Test &amp; Page</title><style>.x{}</style></head><body><h1>Hello</h1><p>World &lt;2026&gt;</p><script>bad()</script></body></html>',
+        url: urlStr,
+      };
+    }
+    return { status: 404, headers: {}, text: 'not found', url: urlStr };
+  });
+
+  try {
+    // 并发去重：同一关键词并发 3 次仅发 1 次上游请求
+    const [p1, p2, p3] = await Promise.all([
+      searchDuckDuckGo('dedupe query', 5),
+      searchDuckDuckGo('dedupe query', 5),
+      searchDuckDuckGo('dedupe query', 5),
+    ]);
+    assert.equal(htmlCalls, 1);
+    assert.equal(p1.length, 2);
+    assert.equal(p2.length, 2);
+    assert.equal(p3.length, 2);
+
+    // HTML 返回 202 anomaly 时自动降级 Lite
+    const liteHits = await searchDuckDuckGo('fallback_lite', 3);
+    assert.equal(liteCalls, 1);
+    assert.equal(liteHits[0].url, 'https://lite.example.com');
+
+    // fetchWebContent 清洗与 HTTPS->HTTP 降级拦截 & allowedHosts
+    const page = await fetchWebContent('https://example.com/article');
+    assert.equal(page.title, 'Test & Page');
+    assert.ok(page.content.includes('Hello') && page.content.includes('World <2026>'));
+    assert.equal(page.content.includes('bad()'), false);
+    assert.equal(fetchCalls, 1);
+    await assert.rejects(() => fetchWebContent('https://example.com/downgrade'), /降级重定向/);
+    await assert.rejects(() => fetchWebContent('https://other.org/', { allowedHosts: ['example.com'] }), /允许列表/);
+
+    // 4) 插件托管工具 (web_search / web_fetch)、HTTP /mcp、/admin/web/* 与 OpenAI web_search_options 自动注入
+    const hooks = await MistralPoolPlugin({}, { autoStart: false, liveQuotaProbe: false });
+    const mcpSearch = JSON.parse(await hooks.tool.web_search.execute({ query: 'dedupe query', count: 5 }));
+    assert.equal(mcpSearch.ok, true);
+    assert.equal(mcpSearch.engine, 'duckduckgo');
+    assert.equal(mcpSearch.count, 2);
+
+    const mcpFetch = JSON.parse(await hooks.tool.web_fetch.execute({ url: 'https://example.com/article' }));
+    assert.equal(mcpFetch.ok, true);
+    assert.ok(mcpFetch.content.includes('Hello'));
+
+    const mcpRpc = await handleMcpJsonRpc({
+      jsonrpc: '2.0',
+      id: 77,
+      method: 'tools/call',
+      params: { name: 'web_search', arguments: { query: 'dedupe query', count: 2 } },
+    });
+    assert.equal(mcpRpc.result.isError, false);
+    assert.equal(JSON.parse(mcpRpc.result.content[0].text).count, 2);
+
+    // 5) tools-bridge 对联网拒答的拦截与参数适配
+    assert.equal(mapNativeCallToClient('ddg_search', [{ type: 'function', function: { name: 'web_search' } }]), 'web_search');
+    assert.deepEqual(
+      adaptNativeArgs('web_search', { q: 'hello', max_results: 4 }, 'web_search', null),
+      { query: 'hello', count: 4 }
+    );
+
+    const eng = createPoolEngine({ staticAccounts: [{ email: 'u@test', cookie: 'ory_session_1=x', pro: true }] });
+    const admSearch = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/web/search?q=dedupe+query&count=2');
+    assert.equal(admSearch.status, 200);
+    assert.equal((await admSearch.json()).count, 2);
+
+    const admFetch = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/web/fetch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com/article' }),
+    });
+    assert.equal(admFetch.status, 200);
+    assert.ok((await admFetch.json()).content.includes('Hello'));
+
+    const seenUpstreamPrompts = [];
+    let chatCallIdx = 0;
+    setRequestTransport(async (_cookie, opts) => {
+      if (opts.path.startsWith('/api/trpc/message.newChat')) {
+        const b = JSON.parse(opts.body);
+        seenUpstreamPrompts.push(b?.['0']?.json?.content?.[0]?.text || '');
+        return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-web-${seenUpstreamPrompts.length}` } } } }]) };
+      }
+      if (opts.path === '/api/chat') {
+        chatCallIdx++;
+        if (seenUpstreamPrompts.length === 1) {
+          return { status: 200, headers: {}, text: makeChatPatches({ text: 'Grounded via DDG.' }) };
+        }
+        return {
+          status: 200,
+          headers: {},
+          text: chatCallIdx === 2
+            ? makeChatPatches({ text: '抱歉，我当前环境无法联网访问互联网。' })
+            : makeChatPatches({ text: '```tool_calls\n[{"name":"web_search","arguments":{"query":"latest news"}}]\n```' }),
+        };
+      }
+      return { status: 404, headers: {}, text: '' };
+    });
+
+    try {
+      // 服务端 web_search_options 自动注入 DuckDuckGo 搜索结果
+      const rSrv = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'mistral-large-4-0',
+          web_search_options: { search_context_size: 'low' },
+          tools: [{ type: 'web_search_preview' }],
+          messages: [{ role: 'user', content: 'dedupe query' }],
+        }),
+      });
+      assert.equal(rSrv.status, 200);
+      const jSrv = await rSrv.json();
+      assert.equal(jSrv.choices[0].message.content, 'Grounded via DDG.');
+      assert.ok(seenUpstreamPrompts[0].includes('[Web Search Results via DuckDuckGo'));
+      assert.ok(seenUpstreamPrompts[0].includes('https://mistral.ai/news'));
+
+      // 客户端传入 web_search function tool 时：无法联网拒答自动催促并还原为 tool_calls
+      const rNudge = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'zai-glm-5-3-flash',
+          tools: [{
+            type: 'function',
+            function: {
+              name: 'web_search',
+              description: 'Search DuckDuckGo',
+              parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+            },
+          }],
+          messages: [{ role: 'user', content: '查一下今天新闻' }],
+        }),
+      });
+      assert.equal(rNudge.status, 200);
+      const jNudge = await rNudge.json();
+      assert.equal(jNudge.choices[0].finish_reason, 'tool_calls');
+      assert.equal(jNudge.choices[0].message.tool_calls[0].function.name, 'web_search');
+    } finally {
+      setRequestTransport(null);
+    }
+  } finally {
+    setWebTransport(null);
+    clearWebCaches();
   }
 });
 

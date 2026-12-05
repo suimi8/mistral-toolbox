@@ -58,7 +58,7 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
     process.exit(1);
   }
   engine.startBackgroundLoops();
-  const handleMcpHttp = createMcpHttpHandler({ roots: opts.fsRoots });
+  const handleMcpHttp = createMcpHttpHandler({ roots: opts.fsRoots, proxy: PROXY_ARG || undefined });
 
   const authOk = (req, url) => {
     const k = engine.getApiKey();

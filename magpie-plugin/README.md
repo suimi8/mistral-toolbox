@@ -45,7 +45,7 @@
 ### 1. 安装插件到 Magpie
 
 **方式 A（推荐）：从 GitHub Releases 下载成品包直接安装**
-1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-1.5.1.zip`（或 `.tgz`）。
+1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-1.6.0.zip`（或 `.tgz`）。
 2. 解压后执行：
    ```sh
    magpie plugin add ./magpie-provider-mistral-pool
@@ -168,12 +168,13 @@ node magpie-plugin/src/local-fs-mcp.mjs --root D:\Downloads\Dia
   - `mistral_list_low_balance`：按剩余额度阈值（默认 `<= 10`）或已用比例单独列出低额度账号（按剩余额度升序排列，支持 `--exclude-zero`）。
   - `mistral_prune_zero_balance` / `mistral_prune_low_balance`：联网核验余额并安全清空确认零余额或低额度账号（自动生成 `.before-prune.bak` 备份；网络失败/403/超时的账号绝不会误删）。
   - `mistral_delete_accounts`：按邮箱列表显式删除指定账号（自动备份 `.before-prune.bak` 并热刷新反代）。
-- **内置本地文件系统 MCP（8 个工具，零外部依赖）**：
-  - `fs_read_file`、`fs_write_file`、`fs_edit_file`、`fs_list_dir`、`fs_search_files`（支持 `glob` 与 `grep`）、`fs_mkdir`、`fs_delete`、`fs_stat`。
+- **内置本地文件 & DuckDuckGo 联网 MCP（10 个工具，零外部依赖）**：
+  - 本地文件（8 个）：`fs_read_file`、`fs_write_file`、`fs_edit_file`、`fs_list_dir`、`fs_search_files`（支持 `glob` 与 `grep`）、`fs_mkdir`、`fs_delete`、`fs_stat`。
+  - 联网搜索与抓取（2 个）：`web_search`（DuckDuckGo HTML / Lite / Instant Answer 三级降级 + 边缘 IP 粘性容灾）、`web_fetch`（公开网页正文提取 + SSRF 防护），同时兼容 OpenAI `web_search_options` / `{ type: "web_search_preview" }` 服务端自动检索增强。
   - **三种接入方式**：
-    1. **Magpie 原生托管 MCP（零配置即用）**：插件加载后自动暴露在 `http://127.0.0.1:3425/mcp/magpie/tools`（工具名带 `magpie-plugin_fs_*` 前缀）。
+    1. **Magpie 原生托管 MCP（零配置即用）**：插件加载后自动暴露在 `http://127.0.0.1:3425/mcp/magpie/tools`（工具名带 `magpie-plugin_fs_*` / `magpie-plugin_web_*` 前缀）。
     2. **本地反代 Streamable HTTP MCP**：`http://127.0.0.1:8799/mcp`（支持 `initialize` / `tools/list` / `tools/call`）。
-    3. **独立 Stdio MCP CLI**：`node magpie-plugin/src/local-fs-mcp.mjs`（或全局安装后的 `mistral-fs-mcp`），可直接写入任意支持 Stdio MCP 的客户端配置中。
+    3. **独立 Stdio MCP CLI**：`node magpie-plugin/src/local-fs-mcp.mjs`（或全局安装后的 `mistral-fs-mcp`，另有命令行 `mistral-web-search`）。
 
 ---
 
@@ -198,7 +199,9 @@ node magpie-plugin/src/local-fs-mcp.mjs --root D:\Downloads\Dia
 | `/admin/register` · `/admin/register/:id` | `GET` / `POST` | 启动异步/同步注册或已有 Free 升级任务，轮询实时进度与日志 |
 | `/admin/register/:id/stop` | `POST` | 中止正在运行的批量注册任务 |
 | `/admin/profile` · `/admin/reload` · `/admin/usage` | `GET` / `POST` | 切换 UA 形态、热重载账号库、查看估算 Token 用量 |
-| `/mcp` | `GET` / `POST` / `DELETE` | 内置本地文件系统 MCP Server（Streamable HTTP + JSON-RPC 2.0） |
+| `/admin/web/search` | `GET` / `POST` | 通过 DuckDuckGo 搜索公开网页（参数 `q`/`query`、`count`、`region`） |
+| `/admin/web/fetch` | `POST` | 抓取公开网页纯文本正文（参数 `url`、`maxChars`，带 SSRF 防护） |
+| `/mcp` | `GET` / `POST` / `DELETE` | 内置本地文件（8 工具）+ DuckDuckGo 联网（2 工具）MCP Server（Streamable HTTP + JSON-RPC 2.0） |
 
 ---
 
@@ -215,7 +218,8 @@ magpie-plugin/
 │   ├── mistral-api.mjs       # chat.mistral.ai HTTP/2 通信、CONNECT 代理、多模态上传、6200 限速识别
 │   ├── tools-bridge.mjs      # OpenAI tools <-> 非对抗式 Action Schemas 与 Vibe 原生工具桥接
 │   ├── local-fs-tools.mjs    # 内置零依赖本地文件系统 8 工具核心实现与可选根目录沙箱
-│   ├── local-fs-mcp.mjs      # 内置本地文件系统 MCP Server（Stdio CLI + Streamable HTTP）
+│   ├── local-fs-mcp.mjs      # 内置本地文件与 DuckDuckGo 联网 MCP Server（Stdio CLI + Streamable HTTP）
+│   ├── web-tools.mjs         # 零依赖 DuckDuckGo 三级搜索 + 边缘 IP 粘性容灾 + SSRF 防护网页抓取
 │   ├── pool-engine.mjs       # 账号池调度、会话自愈、统计汇总与统一 /admin/* 路由核心
 │   ├── proxy-server.mjs      # 独立 OpenAI 兼容 HTTP 反代与控制台服务器
 │   ├── panel-html.mjs        # 零 CDN 自包含控制台前端页面（HTML/CSS/JS）
@@ -226,6 +230,7 @@ magpie-plugin/
 │   └── usage.mjs             # 直连及 Pro/Free 分档池月度额度窗口探测
 ├── tools/
 │   ├── balances.mjs          # 全量余额查询与零余额安全清空 CLI（bin: mistral-balances）
+│   ├── web-search.mjs        # DuckDuckGo 搜索与网页抓取 CLI（bin: mistral-web-search）
 │   ├── register.mjs          # 批量注册 / 耗尽自动停止 / Free 升 Pro CLI（bin: mistral-register）
 │   ├── inspect-pool.mjs      # 账号体检 CLI（bin: mistral-inspect，支持 --prune-zero）
 │   └── import-accounts.mjs   # 批量导入 Magpie plugin-auth.json CLI
