@@ -238,19 +238,37 @@ export function createCfManualSessionManager({ onCaptured = null, defaultProxy =
       ...(proxy ? [`--proxy-server=${proxy}`] : []),
       hasCookie ? 'about:blank' : url,
     ];
-    const child = spawn(browserPath, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    let child;
     let exited = false;
-    child.once('exit', () => { exited = true; });
+    if (process.platform === 'win32') {
+      const psEsc = (s) => `'${String(s).replace(/'/g, "''")}'`;
+      const psCmd = `Start-Process -FilePath ${psEsc(browserPath)} -ArgumentList @(${args.map(psEsc).join(',')}) -WindowStyle Normal`;
+      child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psCmd], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } else {
+      child = spawn(browserPath, args, { detached: true, stdio: 'ignore', windowsHide: false });
+      child.once('exit', () => { exited = true; });
+    }
 
     if (hasCookie) {
       await injectCookiesAndNavigate(port, cookie, url, 10000);
     }
 
     const cleanup = () => {
-      try { if (!exited) child.kill(); } catch {}
+      // 优先通过 CDP Browser.close 优雅关闭我们启动的那个独立浏览器窗口
+      fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((v) => (v?.webSocketDebuggerUrl ? cdpSend(v.webSocketDebuggerUrl, 'Browser.close', {}, 2000) : null))
+        .catch(() => {});
+      if (process.platform !== 'win32') {
+        try { if (!exited) child.kill(); } catch {}
+      }
       setTimeout(() => {
         try { rmSync(userDataDir, { recursive: true, force: true }); } catch {}
-      }, 600);
+      }, 1000);
     };
 
     const waitForPass = () => new Promise((resolve) => {
