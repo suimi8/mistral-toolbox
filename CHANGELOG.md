@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.5.1] - 2026-12-05
+
+### 新增
+
+- **低额度账号单独列表、自定义阈值筛选与安全删除**：
+  - **核心能力（`src/balance.mjs`）**：新增 `DEFAULT_LOW_BALANCE_THRESHOLD (10)`、`isLowBalanceAccount`（支持 `maxRemaining`、`minUsagePct`、`includeZero` 与防误删守卫）、`listLowBalanceAccounts`（按剩余额度升序排列）、`pruneLowBalanceAccounts` 与 `deleteAccountRecords`（支持 `.before-prune.bak` 备份与 `dryRun`）；`summarizeBalances` 增加 `lowBalanceCount` / `lowEmails`。
+  - **引擎与 HTTP 管理端（`src/pool-engine.mjs` / `src/proxy-server.mjs`）**：新增 `GET /admin/balances/low`、`POST /admin/balances/prune-low`、`POST /admin/accounts/delete`，支持 query/JSON 参数过滤与删除后自动热重载池。
+  - **Web 控制台 `/panel`（`src/panel-html.mjs`）**：在「账号池明细」上方新增独立「**低额度账号**」卡片（支持自定义剩余上限与快速预设 `0/2/5/10/50`、已用百分比阈值、排除 0 余额开关、多选批量删、单行直删及一键联网复核清空），主明细表同步增加「低额度」筛选与单行「删除」操作，总览卡支持多币种（EUR + USD）同时展示。
+  - **MCP 工具 & CLI（`index.mjs` / `tools/balances.mjs`）**：新增 `mistral_list_low_balance`、`mistral_prune_low_balance`、`mistral_delete_accounts`；CLI 增补 `--low-only`、`--low-threshold`、`--min-usage-pct`、`--exclude-zero`、`--prune-low` 与 `--delete-emails`。
+
 ## [1.5.0] - 2026-12-05
 
 ### 新增

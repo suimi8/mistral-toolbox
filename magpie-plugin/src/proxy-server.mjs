@@ -125,7 +125,7 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
       }
     };
 
-    const adminRes = await engine.handleAdminRoute(req.method, p, () => readJson(512 * 1024));
+    const adminRes = await engine.handleAdminRoute(req.method, p, () => readJson(512 * 1024), url.searchParams);
     if (adminRes) {
       res.writeHead(adminRes.status, adminRes.headers);
       res.end(adminRes.bodyText);

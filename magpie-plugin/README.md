@@ -45,7 +45,7 @@
 ### 1. 安装插件到 Magpie
 
 **方式 A（推荐）：从 GitHub Releases 下载成品包直接安装**
-1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-1.5.0.zip`（或 `.tgz`）。
+1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-1.5.1.zip`（或 `.tgz`）。
 2. 解压后执行：
    ```sh
    magpie plugin add ./magpie-provider-mistral-pool
@@ -163,9 +163,11 @@ node magpie-plugin/src/local-fs-mcp.mjs --root D:\Downloads\Dia
 ### 暴露给 Agent 的工具 & 内置本地文件 MCP
 - **账号池与余额管理**：
   - `mistral_register`：支持参数 `count`（`0` 代表直到邮箱耗尽）、`untilMailboxExhausted`、`maxCount`、`mode`（`auto|free|pro`）、`feimaoTokens`、`card`、`promoCode`、`proxy`、`dryRun`。
-  - `mistral_pool_status`：查看账号库总计、有效入池数、Pro/Free 分布、可用银行卡数量及缓存总余额 / 零余额统计。
+  - `mistral_pool_status`：查看账号库总计、有效入池数、Pro/Free 分布、可用银行卡数量及缓存总余额 / 低额度 / 零余额统计。
   - `mistral_query_balances`：并发联网查询全部（或指定）账号实时 `billing.budget` 余额与已用百分比，写回 `accounts.json` 并按币种汇总总额。
-  - `mistral_prune_zero_balance`：联网核验所有账号余额并安全清空确认余额为 `0` 的账号（自动生成 `.before-prune.bak` 备份；网络失败/403/超时的账号绝不会误删）。
+  - `mistral_list_low_balance`：按剩余额度阈值（默认 `<= 10`）或已用比例单独列出低额度账号（按剩余额度升序排列，支持 `--exclude-zero`）。
+  - `mistral_prune_zero_balance` / `mistral_prune_low_balance`：联网核验余额并安全清空确认零余额或低额度账号（自动生成 `.before-prune.bak` 备份；网络失败/403/超时的账号绝不会误删）。
+  - `mistral_delete_accounts`：按邮箱列表显式删除指定账号（自动备份 `.before-prune.bak` 并热刷新反代）。
 - **内置本地文件系统 MCP（8 个工具，零外部依赖）**：
   - `fs_read_file`、`fs_write_file`、`fs_edit_file`、`fs_list_dir`、`fs_search_files`（支持 `glob` 与 `grep`）、`fs_mkdir`、`fs_delete`、`fs_stat`。
   - **三种接入方式**：
@@ -186,9 +188,10 @@ node magpie-plugin/src/local-fs-mcp.mjs --root D:\Downloads\Dia
 | `/v1/models` · `/v1/models/:id` | `GET` | 查询可用模型列表与单模型详情 |
 | `/health` | `GET` | 反代存活探针 |
 | `/admin/pool` · `/admin/accounts` | `GET` | 实时账号池计数、策略、逐账号余额与总余额汇总 |
-| `/admin/balances` | `GET` | 读取全量账号缓存余额与零余额汇总 |
+| `/admin/balances` · `/admin/balances/low` | `GET` | 读取全量缓存余额，或按 `maxRemaining` / `minUsagePct` / `includeZero` 单独列出低额度账号 |
 | `/admin/balances/query` | `POST` | 并发联网查询全部（或指定）账号余额并原子写回 `accounts.json`（可选 `pruneZero` / `dryRun`） |
-| `/admin/balances/prune` | `POST` | 联网复核余额并安全清空确认余额为 0 的账号（自动生成 `.before-prune.bak` 备份并热重载池） |
+| `/admin/balances/prune` · `/admin/balances/prune-low` | `POST` | 联网复核余额并安全清空零余额或低额度账号（自动生成 `.before-prune.bak` 备份并热重载池） |
+| `/admin/accounts/delete` | `POST` | 按 `emails` 列表显式删除指定账号（自动备份 `.before-prune.bak` 并热重载池） |
 | `/admin/strategy` | `GET` / `POST` | 查询或热切换调度策略（`round-robin` / `pro-first`） |
 | `/admin/tokens` · `/admin/tokens/test` | `GET` / `POST` | 读写 `feimao_tokens.txt` 并探测 Token 与游客接口 |
 | `/admin/cards` | `GET` / `POST` | 读写 `cards.txt` 并统计可用未绑定卡数量 |

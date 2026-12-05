@@ -21,7 +21,16 @@ import {
 import { batchRegister, upgradeExistingAccounts } from './registrar.mjs';
 import { loadTokensFile, saveTokensFile, testFeimaoTokens } from './mailbox.mjs';
 import { inspectCardPool, saveCardsFile, loadAccountsFile } from './account-store.mjs';
-import { computeAccountBalance, pruneZeroBalanceAccounts, queryAllAccountBalances, summarizeBalances } from './balance.mjs';
+import {
+  computeAccountBalance,
+  DEFAULT_LOW_BALANCE_THRESHOLD,
+  deleteAccountRecords,
+  isLowBalanceAccount,
+  listLowBalanceAccounts,
+  pruneLowBalanceAccounts,
+  queryAllAccountBalances,
+  summarizeBalances,
+} from './balance.mjs';
 import { renderPanelHtml } from './panel-html.mjs';
 import {
   buildToolsPlan,
@@ -1168,7 +1177,7 @@ export function createPoolEngine(options = {}) {
   }
 
   /** 处理控制台页面及 /admin/* 管理接口，同时被 HTTP 代理与进程内 fetch 复用 */
-  async function handleAdminRoute(method, path, readJsonBody) {
+  async function handleAdminRoute(method, path, readJsonBody, searchParams = null) {
     const jsonRes = (status, obj) => ({
       status,
       headers: { 'content-type': 'application/json' },
@@ -1190,6 +1199,19 @@ export function createPoolEngine(options = {}) {
     }
     if (method === 'GET' && path === '/admin/balances') {
       const data = await queryBalances({ live: false });
+      return jsonRes(200, { ok: true, ...data });
+    }
+    if (method === 'GET' && path === '/admin/balances/low') {
+      const maxRemRaw = searchParams?.get('maxRemaining');
+      const minPctRaw = searchParams?.get('minUsagePct');
+      const incZeroRaw = searchParams?.get('includeZero');
+      const liveRaw = searchParams?.get('live');
+      const data = await listLowBalances({
+        maxRemaining: maxRemRaw !== null && maxRemRaw !== undefined && maxRemRaw !== '' ? Number(maxRemRaw) : DEFAULT_LOW_BALANCE_THRESHOLD,
+        minUsagePct: minPctRaw !== null && minPctRaw !== undefined && minPctRaw !== '' ? Number(minPctRaw) : null,
+        includeZero: incZeroRaw == null ? true : incZeroRaw !== 'false' && incZeroRaw !== '0',
+        live: liveRaw === 'true' || liveRaw === '1',
+      });
       return jsonRes(200, { ok: true, ...data });
     }
     if (method === 'POST' && path === '/admin/balances/query') {
@@ -1225,6 +1247,35 @@ export function createPoolEngine(options = {}) {
       } catch (e) {
         return jsonRes(500, { error: { message: e.message || String(e), type: 'balance_prune_error' } });
       }
+    }
+    if (method === 'POST' && path === '/admin/balances/prune-low') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      try {
+        const res = await pruneLowBalances({
+          maxRemaining: body?.maxRemaining !== undefined && body?.maxRemaining !== null && body?.maxRemaining !== '' ? Number(body.maxRemaining) : DEFAULT_LOW_BALANCE_THRESHOLD,
+          minUsagePct: body?.minUsagePct !== undefined && body?.minUsagePct !== null && body?.minUsagePct !== '' ? Number(body.minUsagePct) : null,
+          includeZero: body?.includeZero !== false,
+          emails: Array.isArray(body?.emails) ? body.emails : null,
+          live: body?.live !== false,
+          concurrency: body?.concurrency,
+          timeoutMs: body?.timeoutMs,
+          dryRun: body?.dryRun === true,
+        });
+        return jsonRes(200, { ok: true, ...res });
+      } catch (e) {
+        return jsonRes(500, { error: { message: e.message || String(e), type: 'low_balance_prune_error' } });
+      }
+    }
+    if (method === 'POST' && path === '/admin/accounts/delete') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      const emails = Array.isArray(body?.emails) ? body.emails : (body?.email ? [body.email] : []);
+      if (!emails.length) {
+        return jsonRes(400, { error: { message: '缺少 emails 列表', type: 'invalid_request_error' } });
+      }
+      const res = deleteAccounts(emails, { dryRun: body?.dryRun === true, backup: body?.backup !== false });
+      return jsonRes(200, { ok: true, ...res });
     }
     if (method === 'GET' && path === '/admin/usage') {
       return jsonRes(200, { estimated: true, ...usageStats() });
@@ -1354,7 +1405,7 @@ export function createPoolEngine(options = {}) {
         throw e;
       }
     };
-    const adminRes = await handleAdminRoute(method, path, readFetchJson);
+    const adminRes = await handleAdminRoute(method, path, readFetchJson, u.searchParams);
     if (adminRes) {
       return new Response(adminRes.bodyText, { status: adminRes.status, headers: adminRes.headers });
     }
@@ -1459,6 +1510,7 @@ export function createPoolEngine(options = {}) {
         authFailed: !!live?.authFailed,
         blockedFor: live && live.blockedUntil > now ? Math.ceil((live.blockedUntil - now) / 1000) : 0,
         balance,
+        isLowBalance: isLowBalanceAccount(balance, { quotaError: rec.quota_error }),
         quotaCheckedAt: rec.quota_checked_at || null,
         quotaError: rec.quota_error || null,
       });
@@ -1476,6 +1528,7 @@ export function createPoolEngine(options = {}) {
         authFailed: !!a.authFailed,
         blockedFor: a.blockedUntil > now ? Math.ceil((a.blockedUntil - now) / 1000) : 0,
         balance,
+        isLowBalance: isLowBalanceAccount(balance),
         quotaCheckedAt: a.quotaCheckedAt || null,
         quotaError: null,
       });
@@ -1485,6 +1538,7 @@ export function createPoolEngine(options = {}) {
       pro: r.pro,
       balance: r.balance,
       confirmedZero: !r.quotaError && r.balance?.isZero === true,
+      quotaError: r.quotaError,
       source: 'cached',
       ok: Boolean(r.balance?.known),
     })));
@@ -1495,6 +1549,9 @@ export function createPoolEngine(options = {}) {
       free: rows.filter((r) => !r.pro && r.valid).length,
       invalid: rows.filter((r) => !r.valid).length,
       zeroBalance: balSummary.zeroBalanceCount,
+      lowBalanceThreshold: balSummary.lowBalanceThreshold,
+      lowBalance: balSummary.lowBalanceCount,
+      lowEmails: balSummary.lowEmails,
       currency: balSummary.currency,
       totalInitial: balSummary.totalInitial,
       totalUsed: balSummary.totalUsed,
@@ -1561,6 +1618,94 @@ export function createPoolEngine(options = {}) {
 
   async function pruneZeroBalances(opts = {}) {
     return queryBalances({ ...opts, pruneZero: true });
+  }
+
+  async function listLowBalances(opts = {}) {
+    const hasDisk = Boolean(accountsFile && existsSync(accountsFile));
+    const memMap = hasDisk ? null : buildInMemoryAccountsMap();
+    const res = await listLowBalanceAccounts({
+      accountsFile: hasDisk ? accountsFile : null,
+      accountsMap: memMap,
+      emails: opts.emails || null,
+      maxRemaining: opts.maxRemaining !== undefined ? opts.maxRemaining : DEFAULT_LOW_BALANCE_THRESHOLD,
+      minUsagePct: opts.minUsagePct ?? null,
+      includeZero: opts.includeZero !== false,
+      live: opts.live === true,
+      concurrency: opts.concurrency ?? 4,
+      timeoutMs: opts.timeoutMs ?? 10000,
+      writeBack: hasDisk && opts.writeBack !== false,
+    });
+    if (!hasDisk && opts.live) {
+      const byEmail = new Map(res.items.map((it) => [it.email, it]));
+      for (const a of pool) {
+        const item = byEmail.get(a.email);
+        if (item?.ok && item.budget) {
+          a.budget = item.budget;
+          a.quotaCheckedAt = item.quotaCheckedAt;
+        }
+      }
+    } else if (hasDisk && opts.live) {
+      reloadPool('低额度余额查询');
+    }
+    return res;
+  }
+
+  async function pruneLowBalances(opts = {}) {
+    const hasDisk = Boolean(accountsFile && existsSync(accountsFile));
+    const memMap = hasDisk ? null : buildInMemoryAccountsMap();
+    const res = await pruneLowBalanceAccounts({
+      accountsFile: hasDisk ? accountsFile : null,
+      accountsMap: memMap,
+      emails: opts.emails || null,
+      maxRemaining: opts.maxRemaining !== undefined ? opts.maxRemaining : DEFAULT_LOW_BALANCE_THRESHOLD,
+      minUsagePct: opts.minUsagePct ?? null,
+      includeZero: opts.includeZero !== false,
+      live: opts.live !== false,
+      concurrency: opts.concurrency ?? 4,
+      timeoutMs: opts.timeoutMs ?? 10000,
+      dryRun: opts.dryRun === true,
+    });
+    if (!hasDisk) {
+      const byEmail = new Map(res.items.map((it) => [it.email, it]));
+      const deletedSet = new Set(res.pruned && !res.dryRun ? (res.pruned.deleted || []) : []);
+      for (let i = pool.length - 1; i >= 0; i--) {
+        const a = pool[i];
+        if (deletedSet.has(a.email)) {
+          pool.splice(i, 1);
+          continue;
+        }
+        const item = byEmail.get(a.email);
+        if (item?.ok && item.budget) {
+          a.budget = item.budget;
+          a.quotaCheckedAt = item.quotaCheckedAt;
+        }
+      }
+    } else if (!opts.dryRun && res.pruned?.deleted?.length) {
+      reloadPool('清空低额度账号');
+    } else if (opts.live !== false) {
+      reloadPool('低额度检查');
+    }
+    return res;
+  }
+
+  function deleteAccounts(emails, { dryRun = false, backup = true } = {}) {
+    const hasDisk = Boolean(accountsFile && existsSync(accountsFile));
+    if (hasDisk) {
+      const res = deleteAccountRecords({ accountsFile, emails, backup, dryRun });
+      if (!dryRun && res.deleted?.length) {
+        reloadPool('删除指定账号');
+      }
+      return res;
+    }
+    const memMap = buildInMemoryAccountsMap();
+    const res = deleteAccountRecords({ accountsMap: memMap, emails, backup: false, dryRun });
+    if (!dryRun && res.deleted?.length) {
+      const deletedSet = new Set(res.deleted);
+      for (let i = pool.length - 1; i >= 0; i--) {
+        if (deletedSet.has(pool[i].email)) pool.splice(i, 1);
+      }
+    }
+    return res;
   }
 
   const snapJob = ({ _promise, _ctl, ...rest }) => rest;
@@ -1813,6 +1958,9 @@ export function createPoolEngine(options = {}) {
     accountsSummary,
     queryBalances,
     pruneZeroBalances,
+    listLowBalances,
+    pruneLowBalances,
+    deleteAccounts,
     getTokensInfo,
     saveTokens,
     probeTokens,

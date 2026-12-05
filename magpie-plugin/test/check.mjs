@@ -23,7 +23,15 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import pluginEntry, { MistralPoolPlugin, _internal } from '../index.mjs';
-import { computeAccountBalance, pruneZeroBalanceAccounts, queryAllAccountBalances } from '../src/balance.mjs';
+import {
+  computeAccountBalance,
+  deleteAccountRecords,
+  isLowBalanceAccount,
+  listLowBalanceAccounts,
+  pruneLowBalanceAccounts,
+  pruneZeroBalanceAccounts,
+  queryAllAccountBalances,
+} from '../src/balance.mjs';
 import { createMcpHttpHandler, handleMcpJsonRpc } from '../src/local-fs-mcp.mjs';
 import { executeLocalFsTool } from '../src/local-fs-tools.mjs';
 import { clearUploadCache, foldStream, sendChat, setRequestTransport, setUpstreamOrigin } from '../src/mistral-api.mjs';
@@ -2441,6 +2449,163 @@ await test('账号余额计算、实时查询写回、零余额安全清空（�
     const mcpStatusAfter = JSON.parse(await hooks.tool.mistral_pool_status.execute());
     assert.equal(mcpStatusAfter.total, 2);
     assert.equal(mcpStatusAfter.zeroBalanceCount, 0);
+  } finally {
+    setRequestTransport(null);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------- 29. 低额度账号单独列出、自定义阈值、显式删除与批量清空 ----------
+await test('低额度账号筛选排序、阈值/比例边界、/admin/balances/low、显式删号及 MCP 工具', async () => {
+  // 1) isLowBalanceAccount 边界与保护
+  assert.equal(isLowBalanceAccount({ known: true, remaining: 8.5, usagePercentage: 0, paygEnabled: false, expired: false, isZero: false }, { maxRemaining: 10 }), true);
+  assert.equal(isLowBalanceAccount({ known: true, remaining: 255, usagePercentage: 0, paygEnabled: false, expired: false, isZero: false }, { maxRemaining: 10 }), false);
+  assert.equal(isLowBalanceAccount({ known: true, remaining: 30, usagePercentage: 88, paygEnabled: false, expired: false, isZero: false }, { maxRemaining: 10, minUsagePct: 85 }), true);
+  assert.equal(isLowBalanceAccount({ known: true, remaining: 0, usagePercentage: 100, paygEnabled: false, expired: false, isZero: true }, { maxRemaining: 10, includeZero: false }), false);
+  assert.equal(isLowBalanceAccount({ known: true, remaining: 1, usagePercentage: 90, paygEnabled: true, expired: false, isZero: false }, { maxRemaining: 10 }), false);
+  assert.equal(isLowBalanceAccount({ known: true, remaining: 1, usagePercentage: 90, paygEnabled: false, expired: true, isZero: false }, { maxRemaining: 10 }), false);
+  assert.equal(isLowBalanceAccount({ known: true, remaining: 1, usagePercentage: 90, paygEnabled: false, expired: false, isZero: false }, { maxRemaining: 10, quotaError: 'HTTP 403' }), false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'mistral-low-'));
+  const accFile = join(dir, 'accounts.json');
+  const seed = {
+    'pro-high@test.local': {
+      email: 'pro-high@test.local',
+      session: { cookies: { ory_session_1: 'pro_high' } },
+      pro: true,
+      valid: true,
+      budget: { usage_percentage: 0, initial_budget: 255, currency: 'EUR', reset_at: '2027-01-01T00:00:00Z', payg_enabled: false },
+    },
+    'free-85@test.local': {
+      email: 'free-85@test.local',
+      session: { cookies: { ory_session_1: 'free_85' } },
+      pro: false,
+      valid: true,
+      budget: { usage_percentage: 0, initial_budget: 8.5, currency: 'EUR', reset_at: '2027-01-01T00:00:00Z', payg_enabled: false },
+    },
+    'free-2@test.local': {
+      email: 'free-2@test.local',
+      session: { cookies: { ory_session_1: 'free_2' } },
+      pro: false,
+      valid: true,
+      budget: { usage_percentage: 76.47, initial_budget: 8.5, remaining_budget: 2, currency: 'EUR', reset_at: '2027-01-01T00:00:00Z', payg_enabled: false },
+    },
+    'free-0@test.local': {
+      email: 'free-0@test.local',
+      session: { cookies: { ory_session_1: 'free_0' } },
+      pro: false,
+      valid: true,
+      budget: { usage_percentage: 100, initial_budget: 8.5, currency: 'EUR', reset_at: '2027-01-01T00:00:00Z', payg_enabled: false },
+    },
+    'err-403@test.local': {
+      email: 'err-403@test.local',
+      session: { cookies: { ory_session_1: 'err_403' } },
+      pro: false,
+      valid: true,
+      budget: { usage_percentage: 90, initial_budget: 8.5, currency: 'EUR', reset_at: '2027-01-01T00:00:00Z', payg_enabled: false },
+      quota_error: 'HTTP 403',
+    },
+  };
+  writeFileSync(accFile, JSON.stringify(seed, null, 2) + '\n', 'utf8');
+
+  setRequestTransport(async (cookie, opts) => {
+    if (!opts.path.startsWith('/api/trpc/billing.budget')) return { status: 404, headers: {}, text: 'not found' };
+    const mk = (b) => ({ status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: b } } }]) });
+    if (cookie.includes('pro_high')) return mk(seed['pro-high@test.local'].budget);
+    if (cookie.includes('free_85')) return mk(seed['free-85@test.local'].budget);
+    if (cookie.includes('free_2')) return mk(seed['free-2@test.local'].budget);
+    if (cookie.includes('free_0')) return mk(seed['free-0@test.local'].budget);
+    if (cookie.includes('err_403')) return { status: 403, headers: {}, text: 'cf blocked' };
+    return { status: 500, headers: {}, text: 'unexpected' };
+  });
+
+  try {
+    // 2) listLowBalanceAccounts（缓存模式，按剩余额度升序，自动跳过 quota_error）
+    const listed10 = await listLowBalanceAccounts({ accountsFile: accFile, maxRemaining: 10, live: false });
+    assert.equal(listed10.lowBalanceCount, 3);
+    assert.deepEqual(listed10.lowEmails, ['free-0@test.local', 'free-2@test.local', 'free-85@test.local']);
+
+    const listed5NoZero = await listLowBalanceAccounts({ accountsFile: accFile, maxRemaining: 5, includeZero: false, live: false });
+    assert.deepEqual(listed5NoZero.lowEmails, ['free-2@test.local']);
+
+    // 3) PoolEngine Web UI & HTTP 管理接口
+    const eng = createPoolEngine({ accountsFile: accFile, quiet: true });
+    eng.reloadPool('init');
+    const rPanel = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/panel');
+    assert.equal(rPanel.status, 200);
+    const panelHtml = await rPanel.text();
+    assert.ok(panelHtml.includes('低额度账号'), 'panel should include dedicated low-balance card');
+    assert.ok(panelHtml.includes('/admin/balances/prune-low'), 'panel should invoke prune-low endpoint');
+    assert.ok(panelHtml.includes('/admin/accounts/delete'), 'panel should invoke explicit delete endpoint');
+
+    const rLow = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/balances/low?maxRemaining=5&includeZero=true');
+    assert.equal(rLow.status, 200);
+    const jLow = await rLow.json();
+    assert.deepEqual(jLow.lowEmails, ['free-0@test.local', 'free-2@test.local']);
+
+    // dryRun 清理 <= 5
+    const rDryLow = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/balances/prune-low', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ maxRemaining: 5, live: true, dryRun: true }),
+    });
+    assert.equal(rDryLow.status, 200);
+    const jDryLow = await rDryLow.json();
+    assert.equal(jDryLow.pruned.dryRun, true);
+    assert.deepEqual(jDryLow.pruned.deleted, ['free-0@test.local', 'free-2@test.local']);
+    assert.ok(JSON.parse(readFileSync(accFile, 'utf8'))['free-2@test.local']);
+
+    // 真实清理 <= 5（删除 free-0 和 free-2，保留 free-85、pro-high 和 403 故障账号）
+    const rPruneLow = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/balances/prune-low', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ maxRemaining: 5, live: true }),
+    });
+    assert.equal(rPruneLow.status, 200);
+    const jPruneLow = await rPruneLow.json();
+    assert.deepEqual(jPruneLow.lowEmails, ['free-0@test.local', 'free-2@test.local']);
+    assert.deepEqual([...jPruneLow.pruned.deleted].sort(), ['free-0@test.local', 'free-2@test.local']);
+    assert.equal(jPruneLow.pruned.remaining, 3);
+    assert.equal(existsSync(`${accFile}.before-prune.bak`), true);
+
+    // 显式删除单个指定账号
+    const rDel = await eng.handleFetch('https://mistral-pool.magpie-plugin.invalid/admin/accounts/delete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ emails: ['free-85@test.local'] }),
+    });
+    assert.equal(rDel.status, 200);
+    const jDel = await rDel.json();
+    assert.deepEqual(jDel.deleted, ['free-85@test.local']);
+    assert.equal(jDel.remaining, 2);
+
+    const diskAfterDel = JSON.parse(readFileSync(accFile, 'utf8'));
+    assert.ok(diskAfterDel['pro-high@test.local']);
+    assert.ok(diskAfterDel['err-403@test.local'], '403 transient failure must never be deleted');
+    assert.equal(diskAfterDel['free-85@test.local'], undefined);
+
+    // 4) MCP 工具 mistral_list_low_balance, mistral_prune_low_balance, mistral_delete_accounts
+    diskAfterDel['free-extra@test.local'] = {
+      email: 'free-extra@test.local',
+      session: { cookies: { ory_session_1: 'free_85' } },
+      pro: false,
+      valid: true,
+      budget: { usage_percentage: 0, initial_budget: 8.5, currency: 'EUR', reset_at: '2027-01-01T00:00:00Z', payg_enabled: false },
+    };
+    writeFileSync(accFile, JSON.stringify(diskAfterDel, null, 2) + '\n', 'utf8');
+
+    const hooks = await MistralPoolPlugin({}, { accountsFile: accFile, autoStart: false, inProcess: true });
+    const mcpLowList = JSON.parse(await hooks.tool.mistral_list_low_balance.execute({ maxRemaining: 10, live: false }));
+    assert.equal(mcpLowList.lowBalanceCount, 1);
+    assert.deepEqual(mcpLowList.lowEmails, ['free-extra@test.local']);
+
+    const mcpLowDry = JSON.parse(await hooks.tool.mistral_prune_low_balance.execute({ maxRemaining: 10, live: true, dryRun: true }));
+    assert.deepEqual(mcpLowDry.pruned.deleted, ['free-extra@test.local']);
+    assert.ok(JSON.parse(readFileSync(accFile, 'utf8'))['free-extra@test.local']);
+
+    const mcpDel = JSON.parse(await hooks.tool.mistral_delete_accounts.execute({ emails: ['free-extra@test.local'] }));
+    assert.deepEqual(mcpDel.deleted, ['free-extra@test.local']);
+    assert.equal(mcpDel.remaining, 2);
   } finally {
     setRequestTransport(null);
     rmSync(dir, { recursive: true, force: true });

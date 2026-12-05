@@ -2,7 +2,7 @@
 
 面向 Mistral Le Chat（chat.mistral.ai）的本地自动化工具集：**批量注册、卡池管理、账号库、用量看板与 OpenAI 兼容反代**，全部功能集中在一个本地 Web GUI 里。
 
-当前版本 **v1.5.0** · 见 [更新日志](CHANGELOG.md) · **新增完整 Magpie Provider 插件：[magpie-plugin/](magpie-plugin/README.md)**（可直接下载 [GitHub Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 中的插件成品包）
+当前版本 **v1.5.1** · 见 [更新日志](CHANGELOG.md) · **新增完整 Magpie Provider 插件：[magpie-plugin/](magpie-plugin/README.md)**（可直接下载 [GitHub Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 中的插件成品包）
 
 > ⚠️ 仅供学习研究：本项目涉及批量注册、绑卡探测与优惠码兑换，可能违反 Mistral / Stripe 的服务条款；请自行评估风险，后果自负。仓库不含任何真实账号、卡号或会话数据。
 
@@ -17,8 +17,9 @@ magpie plugin add ./mistral-toolbox/magpie-plugin
 
 - **Pro + Free 全量入池与混合轮询**：所有 Pro 与 Free 账号统一写回 `accounts.json` 并默认以混合轮询（`round-robin`）参与反代，支持在 Magpie 界面开关切换「混合轮询 / Pro 优先」；新注册账号自动并入顶部「Le Chat 池」行，不产生冗余单账号卡片。
 - **内置浏览器注册控制台（OAuth `/panel`）**：在线填写与检测 **肥猫猫邮箱 Token**（`feimao_tokens.txt`）、编辑 **银行卡池**（`cards.txt`）、勾选 **「以邮箱创建不出来停止」**、查看实时进度条与日志，支持手动停止及将已有 Free 批量升 Pro。
+- **低额度单独列示 & 安全删号（`v1.5.1`）**：Web 控制台 `/panel` 新增独立「**低额度账号**」面板（自定义阈值 `0/2/5/10/50`、已用百分比、勾选批量删、单号直接删与一键清空全部低额度），配套 `GET /admin/balances/low`、`POST /admin/balances/prune-low`、`POST /admin/accounts/delete`，MCP 工具 `mistral_list_low_balance` / `mistral_prune_low_balance` / `mistral_delete_accounts`，以及 CLI `--low-only` / `--prune-low` / `--delete-emails`。
 - **全量余额查询 & 零余额安全清空（`v1.5.0`）**：支持并发联网查询所有账号实时余额（按币种汇总总额）、Web 控制台 `/panel` 一键查询与清空零余额、`mistral_query_balances` / `mistral_prune_zero_balance` MCP 工具、`POST /admin/balances/*` API 与 `node tools/balances.mjs --prune-zero` CLI，删除前自动备份 `.before-prune.bak` 并保护请求失败/403 账号绝不误删。
-- **完整兼容链 & 内置本地文件 MCP**：支持 OpenAI 流式 SSE、多模态图片上传、非对抗式函数调用、Vibe 原生工具桥、`mistral_register` / `mistral_pool_status` / `mistral_query_balances` / `mistral_prune_zero_balance`，以及内置 8 个本地文件系统 MCP 工具（`fs_read_file` / `fs_write_file` / `fs_edit_file` / `fs_list_dir` / `fs_search_files` / `fs_mkdir` / `fs_delete` / `fs_stat`）。
+- **完整兼容链 & 内置本地文件 MCP**：支持 OpenAI 流式 SSE、多模态图片上传、非对抗式函数调用、Vibe 原生工具桥、`mistral_register` / `mistral_pool_status` / `mistral_query_balances` / `mistral_list_low_balance` / `mistral_prune_low_balance` / `mistral_delete_accounts`，以及内置 8 个本地文件系统 MCP 工具（`fs_read_file` / `fs_write_file` / `fs_edit_file` / `fs_list_dir` / `fs_search_files` / `fs_mkdir` / `fs_delete` / `fs_stat`）。
 - 详细安装、API 端点与单测说明见 **[magpie-plugin/README.md](magpie-plugin/README.md)**。
 
 ## 目录

@@ -19,7 +19,16 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadAccountsFile, loadCardPool } from './src/account-store.mjs';
-import { computeAccountBalance, pruneZeroBalanceAccounts, queryAllAccountBalances, summarizeBalances } from './src/balance.mjs';
+import {
+  computeAccountBalance,
+  DEFAULT_LOW_BALANCE_THRESHOLD,
+  deleteAccountRecords,
+  listLowBalanceAccounts,
+  pruneLowBalanceAccounts,
+  pruneZeroBalanceAccounts,
+  queryAllAccountBalances,
+  summarizeBalances,
+} from './src/balance.mjs';
 import { createMagpieFsTools } from './src/local-fs-tools.mjs';
 import { setChatProxy, setClientProfile } from './src/mistral-api.mjs';
 import { cookieOf, createPoolEngine, DEFAULT_MODEL_IDS, DEFAULT_MODELS_META, normalizeCookieInput } from './src/pool-engine.mjs';
@@ -1045,6 +1054,7 @@ export const MistralPoolPlugin = async (_input, options) => {
               pro: a?.pro === true,
               balance,
               confirmedZero: !a?.quota_error && balance.isZero === true,
+              quotaError: a?.quota_error || null,
               source: 'cached',
               ok: balance.known,
             };
@@ -1064,6 +1074,8 @@ export const MistralPoolPlugin = async (_input, options) => {
             totalRemaining: balSummary.totalRemaining,
             zeroBalanceCount: balSummary.zeroBalanceCount,
             zeroEmails: balSummary.zeroEmails,
+            lowBalanceThreshold: balSummary.lowBalanceThreshold,
+            lowBalanceCount: balSummary.lowBalanceCount,
             totalsByCurrency: balSummary.totalsByCurrency,
           }, null, 2);
         },
@@ -1106,6 +1118,121 @@ export const MistralPoolPlugin = async (_input, options) => {
           }, null, 2);
         },
       },
+      mistral_list_low_balance: {
+        description: '单独列出低额度 Mistral 账号（默认剩余额度 <= 10，按剩余额度升序排列；支持按比例与排除零余额）',
+        args: {
+          type: 'object',
+          properties: {
+            maxRemaining: { type: 'number', description: '剩余额度上限阈值（默认 10）' },
+            minUsagePct: { type: 'number', description: '可选：最低已用百分比阈值（如 80 表示已用 >= 80%）' },
+            includeZero: { type: 'boolean', description: '是否包含余额为 0 的账号（默认 true）' },
+            live: { type: 'boolean', description: '是否先联网刷新再筛选（默认 false，使用最新缓存）' },
+            concurrency: { type: 'integer', description: '并发查询数（默认 4）' },
+            timeoutMs: { type: 'integer', description: '单账号超时毫秒数（默认 10000）' },
+            proxy: { type: 'string', description: '可选：HTTP 代理地址' },
+          },
+        },
+        async execute(args = {}) {
+          const dir = resolveRegDir(null);
+          const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
+          const res = await listLowBalanceAccounts({
+            accountsFile: accFile,
+            maxRemaining: args.maxRemaining !== undefined && args.maxRemaining !== null ? Number(args.maxRemaining) : DEFAULT_LOW_BALANCE_THRESHOLD,
+            minUsagePct: args.minUsagePct !== undefined && args.minUsagePct !== null ? Number(args.minUsagePct) : null,
+            includeZero: args.includeZero !== false,
+            live: args.live === true,
+            concurrency: args.concurrency ?? 4,
+            timeoutMs: args.timeoutMs ?? 10000,
+            proxy: args.proxy || opts.proxy || undefined,
+          });
+          if (args.live === true) {
+            await notifyReloadAfterEnroll(dirname(accFile));
+          }
+          return JSON.stringify({
+            accountsFile: res.accountsFile,
+            threshold: res.threshold,
+            total: res.total,
+            lowBalanceCount: res.lowBalanceCount,
+            lowEmails: res.lowEmails,
+            totalsByCurrency: res.totalsByCurrency,
+            lowBalanceItems: res.lowBalanceItems.map(({ budget, ...rest }) => rest),
+          }, null, 2);
+        },
+      },
+      mistral_prune_low_balance: {
+        description: '联网复核并批量清空低额度 Mistral 账号（删除前自动备份 .before-prune.bak；查询失败账号绝不误删，支持 dryRun 与指定邮箱子集）',
+        args: {
+          type: 'object',
+          properties: {
+            maxRemaining: { type: 'number', description: '剩余额度上限阈值（默认 10）' },
+            minUsagePct: { type: 'number', description: '可选：最低已用百分比阈值' },
+            includeZero: { type: 'boolean', description: '是否包含余额为 0 的账号（默认 true）' },
+            emails: { type: 'array', items: { type: 'string' }, description: '可选：仅在指定邮箱列表中检查并删除' },
+            live: { type: 'boolean', description: '删除前是否联网复核（默认 true）' },
+            concurrency: { type: 'integer', description: '并发查询数（默认 4）' },
+            timeoutMs: { type: 'integer', description: '单账号超时毫秒数（默认 10000）' },
+            dryRun: { type: 'boolean', description: '演练模式，仅返回预计删除名单但不实际写盘删除（默认 false）' },
+            proxy: { type: 'string', description: '可选：HTTP 代理地址' },
+          },
+        },
+        async execute(args = {}) {
+          const dir = resolveRegDir(null);
+          const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
+          const res = await pruneLowBalanceAccounts({
+            accountsFile: accFile,
+            maxRemaining: args.maxRemaining !== undefined && args.maxRemaining !== null ? Number(args.maxRemaining) : DEFAULT_LOW_BALANCE_THRESHOLD,
+            minUsagePct: args.minUsagePct !== undefined && args.minUsagePct !== null ? Number(args.minUsagePct) : null,
+            includeZero: args.includeZero !== false,
+            emails: Array.isArray(args.emails) ? args.emails : null,
+            live: args.live !== false,
+            concurrency: args.concurrency ?? 4,
+            timeoutMs: args.timeoutMs ?? 10000,
+            dryRun: args.dryRun === true,
+            proxy: args.proxy || opts.proxy || undefined,
+          });
+          if (!args.dryRun) {
+            await notifyReloadAfterEnroll(dirname(accFile));
+          }
+          return JSON.stringify({
+            accountsFile: res.accountsFile,
+            threshold: res.threshold,
+            total: res.total,
+            lowBalanceCount: res.lowBalanceCount,
+            lowEmails: res.lowEmails,
+            pruned: res.pruned,
+            lowBalanceItems: res.lowBalanceItems.map(({ budget, ...rest }) => rest),
+          }, null, 2);
+        },
+      },
+      mistral_delete_accounts: {
+        description: '按邮箱列表显式删除指定的 Mistral 账号（删除前自动生成 .before-prune.bak 备份，并热刷新反代账号池）',
+        args: {
+          type: 'object',
+          required: ['emails'],
+          properties: {
+            emails: { type: 'array', items: { type: 'string' }, description: '要删除的账号邮箱列表' },
+            dryRun: { type: 'boolean', description: '演练模式，不实际删除（默认 false）' },
+          },
+        },
+        async execute(args = {}) {
+          const dir = resolveRegDir(null);
+          const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
+          const emails = Array.isArray(args.emails) ? args.emails : [];
+          if (!emails.length) {
+            throw new Error('emails 必须为非空字符串数组');
+          }
+          const res = deleteAccountRecords({
+            accountsFile: accFile,
+            emails,
+            backup: true,
+            dryRun: args.dryRun === true,
+          });
+          if (!args.dryRun && res.deleted?.length > 0) {
+            await notifyReloadAfterEnroll(dirname(accFile));
+          }
+          return JSON.stringify(res, null, 2);
+        },
+      },
       mistral_prune_zero_balance: {
         description: '联网核验所有 Mistral 账号余额，并永久清空确认余额为 0 的账号（删除前自动生成 .before-prune.bak 备份；查询失败的账号绝不误删）',
         args: {
@@ -1138,6 +1265,121 @@ export const MistralPoolPlugin = async (_input, options) => {
             ...res,
             items: res.items.map(({ budget, ...rest }) => rest),
           }, null, 2);
+        },
+      },
+      mistral_list_low_balance: {
+        description: '单独列出低额度 Mistral 账号（默认剩余额度 <= 10，按剩余额度升序排列；支持按比例与排除零余额）',
+        args: {
+          type: 'object',
+          properties: {
+            maxRemaining: { type: 'number', description: '剩余额度上限阈值（默认 10）' },
+            minUsagePct: { type: 'number', description: '可选：最低已用百分比阈值（如 80 表示已用 >= 80%）' },
+            includeZero: { type: 'boolean', description: '是否包含余额为 0 的账号（默认 true）' },
+            live: { type: 'boolean', description: '是否先联网刷新再筛选（默认 false，使用最新缓存）' },
+            concurrency: { type: 'integer', description: '并发查询数（默认 4）' },
+            timeoutMs: { type: 'integer', description: '单账号超时毫秒数（默认 10000）' },
+            proxy: { type: 'string', description: '可选：HTTP 代理地址' },
+          },
+        },
+        async execute(args = {}) {
+          const dir = resolveRegDir(null);
+          const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
+          const res = await listLowBalanceAccounts({
+            accountsFile: accFile,
+            maxRemaining: args.maxRemaining !== undefined && args.maxRemaining !== null ? Number(args.maxRemaining) : DEFAULT_LOW_BALANCE_THRESHOLD,
+            minUsagePct: args.minUsagePct !== undefined && args.minUsagePct !== null ? Number(args.minUsagePct) : null,
+            includeZero: args.includeZero !== false,
+            live: args.live === true,
+            concurrency: args.concurrency ?? 4,
+            timeoutMs: args.timeoutMs ?? 10000,
+            proxy: args.proxy || opts.proxy || undefined,
+          });
+          if (args.live === true) {
+            await notifyReloadAfterEnroll(dirname(accFile));
+          }
+          return JSON.stringify({
+            accountsFile: res.accountsFile,
+            threshold: res.threshold,
+            total: res.total,
+            lowBalanceCount: res.lowBalanceCount,
+            lowEmails: res.lowEmails,
+            totalsByCurrency: res.totalsByCurrency,
+            lowBalanceItems: res.lowBalanceItems.map(({ budget, ...rest }) => rest),
+          }, null, 2);
+        },
+      },
+      mistral_prune_low_balance: {
+        description: '联网复核并批量清空低额度 Mistral 账号（删除前自动备份 .before-prune.bak；查询失败账号绝不误删，支持 dryRun 与指定邮箱子集）',
+        args: {
+          type: 'object',
+          properties: {
+            maxRemaining: { type: 'number', description: '剩余额度上限阈值（默认 10）' },
+            minUsagePct: { type: 'number', description: '可选：最低已用百分比阈值' },
+            includeZero: { type: 'boolean', description: '是否包含余额为 0 的账号（默认 true）' },
+            emails: { type: 'array', items: { type: 'string' }, description: '可选：仅在指定邮箱列表中检查并删除' },
+            live: { type: 'boolean', description: '删除前是否联网复核（默认 true）' },
+            concurrency: { type: 'integer', description: '并发查询数（默认 4）' },
+            timeoutMs: { type: 'integer', description: '单账号超时毫秒数（默认 10000）' },
+            dryRun: { type: 'boolean', description: '演练模式，仅返回预计删除名单但不实际写盘删除（默认 false）' },
+            proxy: { type: 'string', description: '可选：HTTP 代理地址' },
+          },
+        },
+        async execute(args = {}) {
+          const dir = resolveRegDir(null);
+          const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
+          const res = await pruneLowBalanceAccounts({
+            accountsFile: accFile,
+            maxRemaining: args.maxRemaining !== undefined && args.maxRemaining !== null ? Number(args.maxRemaining) : DEFAULT_LOW_BALANCE_THRESHOLD,
+            minUsagePct: args.minUsagePct !== undefined && args.minUsagePct !== null ? Number(args.minUsagePct) : null,
+            includeZero: args.includeZero !== false,
+            emails: Array.isArray(args.emails) ? args.emails : null,
+            live: args.live !== false,
+            concurrency: args.concurrency ?? 4,
+            timeoutMs: args.timeoutMs ?? 10000,
+            dryRun: args.dryRun === true,
+            proxy: args.proxy || opts.proxy || undefined,
+          });
+          if (!args.dryRun) {
+            await notifyReloadAfterEnroll(dirname(accFile));
+          }
+          return JSON.stringify({
+            accountsFile: res.accountsFile,
+            threshold: res.threshold,
+            total: res.total,
+            lowBalanceCount: res.lowBalanceCount,
+            lowEmails: res.lowEmails,
+            pruned: res.pruned,
+            lowBalanceItems: res.lowBalanceItems.map(({ budget, ...rest }) => rest),
+          }, null, 2);
+        },
+      },
+      mistral_delete_accounts: {
+        description: '按邮箱列表显式删除指定的 Mistral 账号（删除前自动生成 .before-prune.bak 备份，并热刷新反代账号池）',
+        args: {
+          type: 'object',
+          required: ['emails'],
+          properties: {
+            emails: { type: 'array', items: { type: 'string' }, description: '要删除的账号邮箱列表' },
+            dryRun: { type: 'boolean', description: '演练模式，不实际删除（默认 false）' },
+          },
+        },
+        async execute(args = {}) {
+          const dir = resolveRegDir(null);
+          const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
+          const emails = Array.isArray(args.emails) ? args.emails : [];
+          if (!emails.length) {
+            throw new Error('emails 必须为非空字符串数组');
+          }
+          const res = deleteAccountRecords({
+            accountsFile: accFile,
+            emails,
+            backup: true,
+            dryRun: args.dryRun === true,
+          });
+          if (!args.dryRun && res.deleted?.length > 0) {
+            await notifyReloadAfterEnroll(dirname(accFile));
+          }
+          return JSON.stringify(res, null, 2);
         },
       },
       ...createMagpieFsTools({ roots: opts.fsRoots }),

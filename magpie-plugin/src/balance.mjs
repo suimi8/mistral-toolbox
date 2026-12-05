@@ -2,6 +2,8 @@ import { resolve } from 'node:path';
 import { deleteAccountsByEmails, loadAccountsFile, writeAccountsAtomic } from './account-store.mjs';
 import { fetchBudget } from './mistral-api.mjs';
 
+export const DEFAULT_LOW_BALANCE_THRESHOLD = 10;
+
 function roundAmount(value, digits = 4) {
   if (!Number.isFinite(value)) return null;
   const factor = 10 ** digits;
@@ -113,15 +115,44 @@ export function computeAccountBalance(budget) {
   };
 }
 
-export function summarizeBalances(items = []) {
+export function isLowBalanceAccount(
+  balance,
+  {
+    maxRemaining = DEFAULT_LOW_BALANCE_THRESHOLD,
+    minUsagePct = null,
+    includeZero = true,
+    quotaError = null,
+  } = {}
+) {
+  if (quotaError) return false;
+  if (!balance || !balance.known || balance.paygEnabled || balance.expired) return false;
+  if (!includeZero && balance.isZero) return false;
+
+  const hasMax = maxRemaining !== null && maxRemaining !== undefined && maxRemaining !== '' && Number.isFinite(Number(maxRemaining));
+  const hasPct = minUsagePct !== null && minUsagePct !== undefined && minUsagePct !== '' && Number.isFinite(Number(minUsagePct));
+  const hitMax = hasMax && balance.remaining !== null && balance.remaining <= Number(maxRemaining) + 1e-6;
+  const hitPct = hasPct && balance.usagePercentage !== null && balance.usagePercentage >= Number(minUsagePct) - 1e-6;
+  return Boolean(hitMax || hitPct);
+}
+
+export function summarizeBalances(
+  items = [],
+  {
+    maxRemaining = DEFAULT_LOW_BALANCE_THRESHOLD,
+    minUsagePct = null,
+    includeZero = true,
+  } = {}
+) {
   const totalsByCurrency = {};
   let knownCount = 0;
   let zeroBalanceCount = 0;
+  let lowBalanceCount = 0;
   let liveSucceeded = 0;
   let liveFailed = 0;
   let proCount = 0;
   let freeCount = 0;
   const zeroEmails = [];
+  const lowEmails = [];
 
   for (const item of items) {
     if (item.pro) proCount++;
@@ -135,6 +166,11 @@ export function summarizeBalances(items = []) {
     if (item.confirmedZero) {
       zeroBalanceCount++;
       zeroEmails.push(item.email);
+    }
+    const itemQuotaErr = item.quotaError || item.quota_error || (item.source === 'live' && !item.ok ? (item.error || 'fetch_failed') : null);
+    if (isLowBalanceAccount(bal, { maxRemaining, minUsagePct, includeZero, quotaError: itemQuotaErr })) {
+      lowBalanceCount++;
+      lowEmails.push(item.email);
     }
     if (bal.known && (bal.initial !== null || bal.remaining !== null || bal.used !== null)) {
       const cur = bal.currency || 'EUR';
@@ -163,6 +199,9 @@ export function summarizeBalances(items = []) {
     liveFailed,
     zeroBalanceCount,
     zeroEmails,
+    lowBalanceThreshold: maxRemaining,
+    lowBalanceCount,
+    lowEmails,
     currency: primaryCurrency,
     totalInitial: primary.initial,
     totalUsed: primary.used,
@@ -221,6 +260,7 @@ export async function queryAllAccountBalances({
         ok: Boolean(cachedBudget),
         status: null,
         error: cachedBudget ? null : 'no_cached_budget',
+        quotaError: rec.quota_error || null,
         quotaCheckedAt: rec.quota_checked_at || null,
         budget: cachedBudget,
         balance,
@@ -408,4 +448,191 @@ export async function queryAllAccountBalances({
 
 export async function pruneZeroBalanceAccounts(opts = {}) {
   return queryAllAccountBalances({ ...opts, pruneZero: true });
+}
+
+function selectLowBalanceItems(items, { maxRemaining = DEFAULT_LOW_BALANCE_THRESHOLD, minUsagePct = null, includeZero = true, live = false } = {}) {
+  return (items || [])
+    .filter((it) => {
+      if (live && !it.ok) return false;
+      const quotaError = it.quotaError || it.quota_error || (it.source === 'live' && !it.ok ? (it.error || 'fetch_failed') : null);
+      return isLowBalanceAccount(it.balance, { maxRemaining, minUsagePct, includeZero, quotaError });
+    })
+    .sort((a, b) => {
+      const ra = a.balance?.remaining ?? Infinity;
+      const rb = b.balance?.remaining ?? Infinity;
+      if (ra !== rb) return ra - rb;
+      return String(a.email || '').localeCompare(String(b.email || ''));
+    });
+}
+
+export async function listLowBalanceAccounts({
+  accountsFile = null,
+  accountsMap = null,
+  emails = null,
+  maxRemaining = DEFAULT_LOW_BALANCE_THRESHOLD,
+  minUsagePct = null,
+  includeZero = true,
+  live = false,
+  concurrency = 4,
+  timeoutMs = 10000,
+  proxy = undefined,
+  writeBack = true,
+} = {}) {
+  const res = await queryAllAccountBalances({
+    accountsFile,
+    accountsMap,
+    emails,
+    live,
+    concurrency,
+    timeoutMs,
+    proxy,
+    writeBack,
+    pruneZero: false,
+    dryRun: false,
+  });
+  const threshold = { maxRemaining, minUsagePct, includeZero };
+  const lowBalanceItems = selectLowBalanceItems(res.items, { ...threshold, live });
+  const lowEmails = lowBalanceItems.map((it) => it.email);
+  return {
+    ...res,
+    threshold,
+    lowBalanceThreshold: maxRemaining,
+    lowBalanceCount: lowBalanceItems.length,
+    lowEmails,
+    lowBalanceItems,
+  };
+}
+
+export async function pruneLowBalanceAccounts({
+  accountsFile = null,
+  accountsMap = null,
+  emails = null,
+  maxRemaining = DEFAULT_LOW_BALANCE_THRESHOLD,
+  minUsagePct = null,
+  includeZero = true,
+  live = true,
+  concurrency = 4,
+  timeoutMs = 10000,
+  proxy = undefined,
+  dryRun = false,
+} = {}) {
+  const accPath = accountsFile ? resolve(accountsFile) : null;
+  const res = await queryAllAccountBalances({
+    accountsFile: accPath,
+    accountsMap,
+    emails,
+    live,
+    concurrency,
+    timeoutMs,
+    proxy,
+    writeBack: !dryRun,
+    pruneZero: false,
+    dryRun,
+  });
+  const threshold = { maxRemaining, minUsagePct, includeZero };
+  const lowBalanceItems = selectLowBalanceItems(res.items, { ...threshold, live });
+  const targetEmails = lowBalanceItems.map((it) => it.email);
+
+  let pruned;
+  if (dryRun) {
+    pruned = {
+      dryRun: true,
+      accountsFile: accPath,
+      deleted: targetEmails.slice(),
+      remaining: Math.max(0, res.total - targetEmails.length),
+      backupFile: null,
+    };
+  } else if (targetEmails.length > 0) {
+    if (accPath) {
+      pruned = {
+        dryRun: false,
+        ...deleteAccountsByEmails(accPath, targetEmails, { backup: true }),
+      };
+    } else if (accountsMap) {
+      for (const email of targetEmails) delete accountsMap[email];
+      pruned = {
+        dryRun: false,
+        accountsFile: null,
+        deleted: targetEmails.slice(),
+        remaining: Object.keys(accountsMap).length,
+        backupFile: null,
+      };
+    } else {
+      pruned = {
+        dryRun: false,
+        accountsFile: null,
+        deleted: targetEmails.slice(),
+        remaining: Math.max(0, res.total - targetEmails.length),
+        backupFile: null,
+      };
+    }
+  } else {
+    pruned = {
+      dryRun: false,
+      accountsFile: accPath,
+      deleted: [],
+      remaining: res.total,
+      backupFile: null,
+    };
+  }
+
+  return {
+    ...res,
+    threshold,
+    lowBalanceThreshold: maxRemaining,
+    lowBalanceCount: lowBalanceItems.length,
+    lowEmails: targetEmails,
+    lowBalanceItems,
+    pruned,
+  };
+}
+
+export function deleteAccountRecords({
+  accountsFile = null,
+  accountsMap = null,
+  emails = [],
+  backup = true,
+  dryRun = false,
+} = {}) {
+  const accPath = accountsFile ? resolve(accountsFile) : null;
+  const uniqueTargets = [...new Set(
+    (Array.isArray(emails) ? emails : Array.from(emails || []))
+      .map((e) => String(e || '').trim())
+      .filter(Boolean)
+  )];
+
+  if (dryRun) {
+    const all = accPath ? loadAccountsFile(accPath) : (accountsMap || {});
+    const deleted = uniqueTargets.filter((e) => Boolean(all[e]));
+    return {
+      dryRun: true,
+      accountsFile: accPath,
+      deleted,
+      remaining: Math.max(0, Object.keys(all).length - deleted.length),
+      backupFile: null,
+    };
+  }
+
+  if (accPath) {
+    return {
+      dryRun: false,
+      ...deleteAccountsByEmails(accPath, uniqueTargets, { backup }),
+    };
+  }
+
+  const map = accountsMap || {};
+  const deleted = [];
+  for (const email of uniqueTargets) {
+    if (Object.prototype.hasOwnProperty.call(map, email)) {
+      delete map[email];
+      deleted.push(email);
+    }
+  }
+  return {
+    dryRun: false,
+    accountsFile: null,
+    deleted,
+    remaining: Object.keys(map).length,
+    backupFile: null,
+  };
 }

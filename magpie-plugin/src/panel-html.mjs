@@ -114,6 +114,7 @@ export function renderPanelHtml() {
   .btn-danger:hover:not(:disabled) { background: #b91c1c; border-color: #b91c1c; }
   .btn-ok { background: var(--ok); border-color: var(--ok); color: #fff; }
   .btn-ok:hover:not(:disabled) { background: #15803d; border-color: #15803d; }
+  .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
   .pill-group { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: #f8fafc; }
   .pill-group button { border: none; border-radius: 0; background: transparent; padding: 7px 12px; font-size: 12px; }
   .pill-group button.active { background: var(--text); color: #fff; }
@@ -165,7 +166,7 @@ export function renderPanelHtml() {
     <div class="stat"><div class="stat-label">反代在线账号</div><div class="stat-val" id="stTotal">-</div></div>
     <div class="stat"><div class="stat-label">Pro 账号（可用 / 总数）</div><div class="stat-val" style="color:var(--pro)" id="stPro">-</div></div>
     <div class="stat"><div class="stat-label">Free 账号（可用 / 总数）</div><div class="stat-val" style="color:var(--free)" id="stFree">-</div></div>
-    <div class="stat"><div class="stat-label">总剩余额度 / 零余额</div><div class="stat-val" style="font-size:18px" id="stBalance">-</div></div>
+    <div class="stat"><div class="stat-label">总剩余额度（低/零余额）</div><div class="stat-val" style="font-size:16px;line-height:1.35" id="stBalance">-</div></div>
     <div class="stat"><div class="stat-label">当前调度策略</div><div class="stat-val" style="font-size:15px;margin-top:8px" id="stStrat">-</div></div>
   </div>
 
@@ -260,12 +261,66 @@ export function renderPanelHtml() {
 
   <div class="card">
     <h2>
+      <span>
+        低额度账号
+        <span id="lowCountBadge" class="badge badge-warn">0 个</span>
+        <span id="lowStatusToast" class="muted" style="font-size:12px;font-weight:400;margin-left:10px"></span>
+      </span>
+      <div class="row" style="gap:6px;margin-bottom:0;flex-wrap:wrap">
+        <button type="button" class="btn-sm" onclick="toggleSelectAllLow()">全选 / 取消</button>
+        <button id="btnDelLowSel" type="button" class="btn-sm btn-danger" onclick="deleteSelectedLow()">删除所选低额度</button>
+        <button id="btnPruneLowAll" type="button" class="btn-sm btn-danger" onclick="pruneAllLow()">一键清空全部低额度</button>
+      </div>
+    </h2>
+    <div class="row" style="gap:10px;align-items:flex-end;margin-bottom:10px">
+      <div class="field" style="max-width:150px">
+        <label>剩余额度 &lt;=</label>
+        <input type="number" id="lowMaxRem" value="10" min="0" step="0.5" oninput="renderLowBalance()" />
+      </div>
+      <div class="pill-group" title="快速阈值">
+        <button type="button" onclick="setLowPreset(0)">0</button>
+        <button type="button" onclick="setLowPreset(2)">2</button>
+        <button type="button" onclick="setLowPreset(5)">5</button>
+        <button type="button" onclick="setLowPreset(10)">10</button>
+        <button type="button" onclick="setLowPreset(50)">50</button>
+      </div>
+      <div class="field" style="max-width:140px">
+        <label>或 已用 &gt;= %</label>
+        <input type="number" id="lowMinPct" placeholder="留空不按比例" min="0" max="100" step="1" oninput="renderLowBalance()" />
+      </div>
+      <label class="checkline" style="padding-bottom:6px">
+        <input type="checkbox" id="lowIncZero" checked onchange="renderLowBalance()" />
+        包含 0 余额
+      </label>
+    </div>
+    <div class="table-wrap" style="max-height:300px">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:34px"><input type="checkbox" id="lowChkAll" onchange="toggleSelectAllLow(this.checked)" /></th>
+            <th>#</th>
+            <th>邮箱</th>
+            <th>等级</th>
+            <th>余额 / 总额</th>
+            <th>已用比例</th>
+            <th>状态</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="lowTbody"><tr><td colspan="8" class="muted">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
       <span>账号池明细（accounts.json 与运行态）<span id="balStatusToast" class="muted" style="font-size:12px;font-weight:400;margin-left:10px"></span></span>
       <div class="row" style="gap:8px;flex-wrap:wrap">
         <div class="pill-group">
           <button id="fltAll" class="active" type="button" onclick="setFilter('all')">全部</button>
           <button id="fltPro" type="button" onclick="setFilter('pro')">仅 Pro</button>
           <button id="fltFree" type="button" onclick="setFilter('free')">仅 Free</button>
+          <button id="fltLow" type="button" onclick="setFilter('low')">低额度</button>
           <button id="fltZero" type="button" onclick="setFilter('zero')">零余额</button>
         </div>
         <button id="btnQueryBal" class="btn-secondary" type="button" onclick="queryAllBalances()">查询全部余额</button>
@@ -275,9 +330,9 @@ export function renderPanelHtml() {
     <div class="table-wrap">
       <table>
         <thead>
-          <tr><th>#</th><th>邮箱</th><th>等级</th><th>入池状态</th><th>有效</th><th>余额 / 总额</th><th>冷却剩余</th><th>注册时间</th></tr>
+          <tr><th>#</th><th>邮箱</th><th>等级</th><th>入池状态</th><th>有效</th><th>余额 / 总额</th><th>冷却剩余</th><th>注册时间</th><th>操作</th></tr>
         </thead>
-        <tbody id="accTbody"><tr><td colspan="8" class="muted">加载中...</td></tr></tbody>
+        <tbody id="accTbody"><tr><td colspan="9" class="muted">加载中...</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -321,11 +376,109 @@ if (oauthSession) {
   el('oauthBanner').classList.add('show');
 }
 
+let selectedLowEmails = new Set();
+
+function getLowFilterParams() {
+  const maxRaw = el('lowMaxRem')?.value;
+  const pctRaw = el('lowMinPct')?.value;
+  const maxRemaining = maxRaw !== '' && maxRaw != null && Number.isFinite(Number(maxRaw)) ? Number(maxRaw) : null;
+  const minUsagePct = pctRaw !== '' && pctRaw != null && Number.isFinite(Number(pctRaw)) ? Number(pctRaw) : null;
+  const includeZero = el('lowIncZero') ? el('lowIncZero').checked : true;
+  return { maxRemaining, minUsagePct, includeZero };
+}
+
+function isRowLow(r) {
+  if (!r || r.quotaError) return false;
+  const b = r.balance;
+  if (!b || !b.known || b.paygEnabled || b.expired) return false;
+  const { maxRemaining, minUsagePct, includeZero } = getLowFilterParams();
+  if (!includeZero && b.isZero) return false;
+  const hitMax = maxRemaining !== null && b.remaining !== null && b.remaining <= maxRemaining + 1e-6;
+  const hitPct = minUsagePct !== null && b.usagePercentage !== null && b.usagePercentage >= minUsagePct - 1e-6;
+  return hitMax || hitPct;
+}
+
+function setLowPreset(v) {
+  el('lowMaxRem').value = String(v);
+  renderLowBalance();
+  if (currentFilter === 'low') renderAccounts();
+}
+
+function toggleLowEmail(email, checked) {
+  if (!email) return;
+  if (checked) selectedLowEmails.add(email);
+  else selectedLowEmails.delete(email);
+}
+
+function getFilteredLowRows() {
+  return cachedAccounts
+    .filter((r) => isRowLow(r))
+    .sort((a, b) => {
+      const ra = a.balance?.remaining ?? Infinity;
+      const rb = b.balance?.remaining ?? Infinity;
+      if (ra !== rb) return ra - rb;
+      return String(a.email || '').localeCompare(String(b.email || ''));
+    });
+}
+
+function toggleSelectAllLow(forceVal) {
+  const rows = getFilteredLowRows();
+  const target = typeof forceVal === 'boolean'
+    ? forceVal
+    : !(rows.length > 0 && rows.every((r) => selectedLowEmails.has(r.email)));
+  for (const r of rows) {
+    if (target) selectedLowEmails.add(r.email);
+    else selectedLowEmails.delete(r.email);
+  }
+  renderLowBalance();
+}
+
+function renderLowBalance() {
+  const rows = getFilteredLowRows();
+  const validSet = new Set(rows.map((r) => r.email));
+  for (const e of [...selectedLowEmails]) {
+    if (!validSet.has(e)) selectedLowEmails.delete(e);
+  }
+  el('lowCountBadge').textContent = rows.length + ' 个';
+  el('lowCountBadge').className = rows.length > 0 ? 'badge badge-warn' : 'badge badge-ok';
+  const chkAll = el('lowChkAll');
+  if (chkAll) chkAll.checked = rows.length > 0 && rows.every((r) => selectedLowEmails.has(r.email));
+  const tb = el('lowTbody');
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="8" class="muted">当前条件下暂无低额度账号</td></tr>';
+    return;
+  }
+  tb.innerHTML = rows.map((r, i) => {
+    const b = r.balance || {};
+    const cur = b.currency || 'EUR';
+    const rem = b.remaining != null ? b.remaining.toFixed(2) : '-';
+    const init = b.initial != null ? b.initial.toFixed(2) : '-';
+    const pct = b.usagePercentage != null ? (b.usagePercentage + '%') : '-';
+    const tier = r.pro ? '<span class="badge badge-pro">Pro</span>' : '<span class="badge badge-free">Free</span>';
+    const st = b.isZero
+      ? '<span class="badge badge-err">0 余额</span>'
+      : '<span class="badge badge-warn">低额度</span>';
+    const checked = selectedLowEmails.has(r.email) ? ' checked' : '';
+    const emEsc = esc(r.email);
+    return '<tr>'
+      + '<td><input type="checkbox" data-email="' + emEsc + '"' + checked + ' onchange="toggleLowEmail(this.getAttribute(\'data-email\'), this.checked)" /></td>'
+      + '<td>' + (i + 1) + '</td>'
+      + '<td>' + emEsc + '</td>'
+      + '<td>' + tier + '</td>'
+      + '<td>' + esc(rem + ' / ' + init + ' ' + cur) + '</td>'
+      + '<td>' + esc(pct) + '</td>'
+      + '<td>' + st + '</td>'
+      + '<td><button type="button" class="btn-sm btn-danger" data-email="' + emEsc + '" onclick="deleteOneAccount(this.getAttribute(\'data-email\'))">删除</button></td>'
+      + '</tr>';
+  }).join('');
+}
+
 function setFilter(f) {
   currentFilter = f;
   el('fltAll').classList.toggle('active', f === 'all');
   el('fltPro').classList.toggle('active', f === 'pro');
   el('fltFree').classList.toggle('active', f === 'free');
+  el('fltLow').classList.toggle('active', f === 'low');
   el('fltZero').classList.toggle('active', f === 'zero');
   renderAccounts();
 }
@@ -342,6 +495,7 @@ function fmtBalanceCell(r) {
   const pct = b.usagePercentage != null ? (b.usagePercentage + '%') : '-';
   const txt = esc(rem + ' / ' + init + ' ' + cur + ' (' + pct + ')' + (b.paygEnabled ? ' PAYG' : ''));
   if (!r.quotaError && b.isZero) return '<span class="badge badge-err">0 余额</span> <span class="muted">' + txt + '</span>';
+  if (r.isLowBalance) return '<span class="badge badge-warn">低额度</span> ' + txt;
   return txt;
 }
 
@@ -349,12 +503,13 @@ function renderAccounts() {
   const rows = cachedAccounts.filter((r) => {
     if (currentFilter === 'pro') return r.pro;
     if (currentFilter === 'free') return !r.pro;
+    if (currentFilter === 'low') return isRowLow(r);
     if (currentFilter === 'zero') return !r.quotaError && r.balance && r.balance.isZero;
     return true;
   });
   const tb = el('accTbody');
   if (!rows.length) {
-    tb.innerHTML = '<tr><td colspan="8" class="muted">暂无符合条件的账号</td></tr>';
+    tb.innerHTML = '<tr><td colspan="9" class="muted">暂无符合条件的账号</td></tr>';
     return;
   }
   tb.innerHTML = rows.map((r, i) => {
@@ -364,8 +519,18 @@ function renderAccounts() {
     const balHtml = fmtBalanceCell(r);
     const blk = r.blockedFor > 0 ? (r.blockedFor + 's') : '-';
     const ts = r.registeredAt ? String(r.registeredAt).replace('T', ' ').slice(0, 19) : '-';
-    return '<tr><td>' + (i + 1) + '</td><td>' + esc(r.email) + '</td><td>' + tier + '</td><td>' + inP + '</td><td>' + val + '</td><td>' + balHtml + '</td><td>' + blk + '</td><td>' + esc(ts) + '</td></tr>';
+    const emEsc = esc(r.email);
+    return '<tr><td>' + (i + 1) + '</td><td>' + emEsc + '</td><td>' + tier + '</td><td>' + inP + '</td><td>' + val + '</td><td>' + balHtml + '</td><td>' + blk + '</td><td>' + esc(ts) + '</td><td><button type="button" class="btn-sm btn-danger" data-email="' + emEsc + '" onclick="deleteOneAccount(this.getAttribute(\'data-email\'))">删除</button></td></tr>';
   }).join('');
+}
+
+function fmtMultiCurrencyTotal(acc) {
+  const map = acc.totalsByCurrency || {};
+  const keys = Object.keys(map);
+  if (!keys.length) {
+    return acc.totalRemaining != null ? (Number(acc.totalRemaining).toFixed(2) + ' ' + (acc.currency || 'EUR')) : '-';
+  }
+  return keys.map((k) => Number(map[k].remaining || 0).toFixed(2) + ' ' + k).join(' + ');
 }
 
 function esc(s) {
@@ -380,18 +545,97 @@ async function refreshStatus() {
     el('stTotal').textContent = pool.available + ' / ' + pool.total;
     el('stPro').textContent = pool.proAvailable + ' / ' + pool.proCount;
     el('stFree').textContent = pool.freeAvailable + ' / ' + pool.freeCount;
-    const remStr = acc.totalRemaining != null ? (Number(acc.totalRemaining).toFixed(2) + ' ' + (acc.currency || 'EUR')) : '-';
-    el('stBalance').textContent = remStr + ' / ' + (acc.zeroBalance || 0) + ' 个';
+    el('stBalance').textContent = fmtMultiCurrencyTotal(acc) + '（低 ' + (acc.lowBalance || 0) + ' / 零 ' + (acc.zeroBalance || 0) + '）';
     const isRR = pool.poolStrategy === 'round-robin';
     el('stStrat').textContent = isRR ? 'Pro + Free 混合轮询（全部账号均参与反代）' : 'Pro 优先，全部冷却后切换 Free';
     el('stratRR').classList.toggle('active', isRR);
     el('stratPF').classList.toggle('active', !isRR);
     cachedAccounts = acc.accounts || [];
     if (initialEnrolledSnapshot == null) initialEnrolledSnapshot = acc.accounts?.length || 0;
+    renderLowBalance();
     renderAccounts();
   } catch (e) {
     el('healthBadge').textContent = '连接失败: ' + e.message;
     el('healthBadge').className = 'badge badge-err';
+  }
+}
+
+async function deleteOneAccount(email) {
+  if (!email) return;
+  if (!confirm('确认从账号池永久删除 ' + email + '？（删除前会自动生成 .before-prune.bak 备份）')) return;
+  const toast = el('lowStatusToast');
+  toast.textContent = '正在删除 ' + email + '...';
+  toast.style.color = 'var(--muted)';
+  try {
+    const d = await api('/admin/accounts/delete', { method: 'POST', body: JSON.stringify({ emails: [email] }) });
+    selectedLowEmails.delete(email);
+    toast.textContent = '已删除 ' + (d.deleted?.length || 0) + ' 个账号，剩余 ' + d.remaining + ' 个';
+    toast.style.color = 'var(--ok)';
+    await refreshStatus();
+  } catch (e) {
+    toast.textContent = '删除失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  }
+}
+
+async function deleteSelectedLow() {
+  const list = [...selectedLowEmails];
+  if (!list.length) {
+    alert('请先勾选要删除的低额度账号');
+    return;
+  }
+  if (!confirm('确认删除已勾选的 ' + list.length + ' 个低额度账号？（删除前会自动备份 accounts.json.before-prune.bak）')) return;
+  const b1 = el('btnDelLowSel');
+  const b2 = el('btnPruneLowAll');
+  const toast = el('lowStatusToast');
+  b1.disabled = true;
+  b2.disabled = true;
+  toast.textContent = '正在删除所选 ' + list.length + ' 个账号...';
+  toast.style.color = 'var(--muted)';
+  try {
+    const d = await api('/admin/accounts/delete', { method: 'POST', body: JSON.stringify({ emails: list }) });
+    for (const e of (d.deleted || [])) selectedLowEmails.delete(e);
+    toast.textContent = '已删除 ' + (d.deleted?.length || 0) + ' 个选中账号，剩余 ' + d.remaining + ' 个';
+    toast.style.color = 'var(--ok)';
+    await refreshStatus();
+  } catch (e) {
+    toast.textContent = '删除失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  } finally {
+    b1.disabled = false;
+    b2.disabled = false;
+  }
+}
+
+async function pruneAllLow() {
+  const { maxRemaining, minUsagePct, includeZero } = getLowFilterParams();
+  const rows = getFilteredLowRows();
+  const condDesc = (maxRemaining !== null ? ('剩余 <= ' + maxRemaining) : '')
+    + (minUsagePct !== null ? ((maxRemaining !== null ? ' 或 ' : '') + '已用 >= ' + minUsagePct + '%') : '');
+  if (!confirm('确认联网复核余额并删除所有符合条件（' + (condDesc || '低额度') + '，当前列表中 ' + rows.length + ' 个）的账号？\n（删除前会自动生成 accounts.json.before-prune.bak，联网失败账号绝不会误删）')) return;
+  const b1 = el('btnDelLowSel');
+  const b2 = el('btnPruneLowAll');
+  const toast = el('lowStatusToast');
+  b1.disabled = true;
+  b2.disabled = true;
+  toast.textContent = '正在联网复核并清理低额度账号，请稍候...';
+  toast.style.color = 'var(--muted)';
+  try {
+    const d = await api('/admin/balances/prune-low', {
+      method: 'POST',
+      body: JSON.stringify({ maxRemaining, minUsagePct, includeZero, live: true, concurrency: 5 }),
+    });
+    const delN = d.pruned?.deleted?.length || 0;
+    for (const e of (d.pruned?.deleted || [])) selectedLowEmails.delete(e);
+    toast.textContent = '清理完成：已删除 ' + delN + ' 个低额度账号，剩余 ' + (d.pruned?.remaining ?? d.total) + ' 个';
+    toast.style.color = delN > 0 ? 'var(--ok)' : 'var(--muted)';
+    await refreshStatus();
+  } catch (e) {
+    toast.textContent = '清理低额度失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  } finally {
+    b1.disabled = false;
+    b2.disabled = false;
   }
 }
 
