@@ -22,11 +22,11 @@ export function findLocalBrowser() {
   }
   const candidates = process.platform === 'win32'
     ? [
-        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
         'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
         'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
         join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
         join(process.env.LOCALAPPDATA || '', 'Microsoft\\Edge\\Application\\msedge.exe'),
       ]
     : process.platform === 'darwin'
@@ -143,6 +143,7 @@ async function injectCookiesAndNavigate(port, cookieStr, targetUrl, timeoutMs = 
         try { await cdpSend(pageWs, 'Network.setCookies', { cookies }, 4000); } catch {}
       }
       await cdpSend(pageWs, 'Page.navigate', { url: targetUrl }, 5000);
+      try { await cdpSend(pageWs, 'Page.bringToFront', {}, 2000); } catch {}
       return true;
     }
   } catch {}
@@ -235,6 +236,8 @@ export function createCfManualSessionManager({ onCaptured = null, defaultProxy =
       '--no-first-run',
       '--no-default-browser-check',
       '--new-window',
+      '--window-size=1100,820',
+      '--window-position=120,80',
       ...(proxy ? [`--proxy-server=${proxy}`] : []),
       hasCookie ? 'about:blank' : url,
     ];
