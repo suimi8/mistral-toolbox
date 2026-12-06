@@ -1113,20 +1113,22 @@ function beginCfManualPoll() {
 async function startManualCf() {
   const count = Math.min(20, Math.max(1, parseInt(el('cfManualCount').value || '1', 10) || 1));
   const toast = el('cfToast');
-  toast.textContent = '正在启动可见浏览器窗口，请手动完成 Cloudflare 验证...';
-  toast.style.color = 'var(--muted)';
+  // 直接在当前浏览器新标签页打开，100% 保证立刻弹出可见页面
+  try { window.open('https://chat.mistral.ai/work', '_blank'); } catch {}
+  const det = el('cfCard')?.querySelector('details');
+  if (det) det.open = true;
+  toast.textContent = '已在新标签页打开 https://chat.mistral.ai/work，请手动完成 Cloudflare 验证（如后端检测到桌面浏览器也会自动提取）...';
+  toast.style.color = 'var(--ok)';
   try {
     const st = await api('/admin/cf-clearance/manual/start', {
       method: 'POST',
       body: JSON.stringify({ count }),
     });
     renderCfManualState(st);
-    toast.textContent = '已启动（共 ' + st.total + ' 个），请在新打开的浏览器窗口中手动过盾，通过后将自动保存并开启下一个';
-    toast.style.color = 'var(--ok)';
     beginCfManualPoll();
   } catch (e) {
-    toast.textContent = '启动失败: ' + e.message;
-    toast.style.color = 'var(--err)';
+    toast.textContent = '已打开新标签页（后端队列提示: ' + e.message + '），过盾后可直接在下方粘贴保存';
+    toast.style.color = 'var(--warn)';
   }
 }
 
