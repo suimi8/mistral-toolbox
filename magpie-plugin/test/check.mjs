@@ -3219,7 +3219,7 @@ await test('Cloudflare 手动过盾：检测、cf_clearance 合并、不误标�
     if (cfPhase) {
       return { status: 403, headers: { 'cf-mitigated': 'challenge' }, text: '<title>Just a moment...</title>' };
     }
-    if (opts.path.includes('user.session')) {
+    if (opts.path.includes('user.session') || opts.path === '/work') {
       return { status: 200, headers: {}, text: '[{"result":{"data":{"json":{"email":"u@test"}}}}]' };
     }
     if (opts.path.includes('message.newChat')) {
@@ -3365,6 +3365,106 @@ await test('一键顺序手动过盾队列：过了再开启下一个、自动�
   } finally {
     clearCfClearance();
     try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+// 33) SSE 宽限期保活与故障转移保护：工具长响应/思考期间发送 : keep-alive\n\n，同时不阻塞 429 换号与快速错误透传
+await test('SSE 宽限保活与故障转移保护：长耗时 plan 输出保活注释且不阻断首字前 429 换号与快速错误码', async () => {
+  // 1) plan 流式请求超过 graceMs (30ms) 后自动提交头并持续写 : keep-alive\n\n，随后成功下发 tool_calls
+  let reqPhase = 0;
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.startsWith('/api/trpc/message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: `chat-ka-${reqPhase}` } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      await new Promise((r) => setTimeout(r, 110));
+      return {
+        status: 200,
+        headers: {},
+        text: makeChatPatches({ text: '```tool_calls\n[{"name":"Read","arguments":{"file_path":"a.js"}}]\n```' }),
+      };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const eng = createPoolEngine({
+      staticAccounts: [{ email: 'ka1@test', cookie: 'ory_session_1=k1', pro: true }],
+      streamKeepaliveGraceMs: 30,
+      streamKeepaliveIntervalMs: 25,
+    });
+    reqPhase = 1;
+    const res1 = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'zai-glm-5-3-flash',
+        stream: true,
+        tools: [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } } }],
+        messages: [{ role: 'user', content: 'read a.js' }],
+      }),
+    });
+    assert.equal(res1.status, 200);
+    const sse1 = await res1.text();
+    assert.ok(sse1.includes(': keep-alive\n\n'), '慢速 plan 流式请求应下发 : keep-alive 保活注释');
+    assert.ok(sse1.includes('"tool_calls"') && sse1.includes('"Read"'), '保活后应正常下发 tool_calls');
+
+    // 2) graceMs 提交了头与 keep-alive 后账号 1 返回 429，因为 sentContent===0，仍应自动换号到账号 2 完成请求
+    let acc1Slow = true;
+    setRequestTransport(async (cookie, opts) => {
+      if (opts.path.startsWith('/api/trpc/message.newChat')) {
+        if (cookie.includes('s1') && acc1Slow) {
+          await new Promise((r) => setTimeout(r, 70));
+          return { status: 429, headers: { 'retry-after': '10' }, text: 'rate limited slow' };
+        }
+        return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'chat-ka-failover' } } } }]) };
+      }
+      if (opts.path === '/api/chat') {
+        return {
+          status: 200,
+          headers: {},
+          text: makeChatPatches({ text: '```tool_calls\n[{"name":"Read","arguments":{"file_path":"b.js"}}]\n```' }),
+        };
+      }
+      return { status: 404, headers: {}, text: '' };
+    });
+
+    const engFailover = createPoolEngine({
+      staticAccounts: [
+        { email: 's1@test', cookie: 'ory_session_1=s1', pro: true },
+        { email: 's2@test', cookie: 'ory_session_1=s2', pro: true },
+      ],
+      streamKeepaliveGraceMs: 25,
+      streamKeepaliveIntervalMs: 20,
+    });
+    const res2 = await engFailover.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'zai-glm-5-3-flash',
+        stream: true,
+        tools: [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } } }],
+        messages: [{ role: 'user', content: 'read b.js' }],
+      }),
+    });
+    assert.equal(res2.status, 200);
+    const sse2 = await res2.text();
+    assert.ok(sse2.includes(': keep-alive\n\n'));
+    assert.ok(sse2.includes('b.js'), '即使已写保活注释，sentContent===0 时 429 仍应无感换号完成');
+
+    // 3) 默认 graceMs (2500ms) 下快速 429 错误仍保持精确 HTTP 429 状态码透传
+    setRequestTransport(async () => ({ status: 429, headers: { 'retry-after': '12' }, text: 'fast rate limit' }));
+    const engFast = createPoolEngine({
+      staticAccounts: [{ email: 'f1@test', cookie: 'ory_session_1=f1', pro: true }],
+    });
+    const resFast = await engFast.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'zai-glm-5-3-flash', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(resFast.status, 429, '快速 429 应保持返回 HTTP 429 状态码');
+  } finally {
+    setRequestTransport(null);
   }
 });
 

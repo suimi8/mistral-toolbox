@@ -239,6 +239,7 @@ function connectAlt() {
     socket.setTimeout(15000, () => { try { socket.destroy(); } catch {} reject(new Error(`借道 ${info.host} TLS 超时`)); });
     socket.once('error', (e) => reject(new Error(`借道 ${info.host} TLS 失败: ` + e.message.slice(0, 80))));
     socket.once('secureConnect', () => {
+      socket.setTimeout(0);
       try { resolve(connect(upstreamOrigin, { protocol: 'https:', createConnection: () => socket })); }
       catch (e) { reject(e); }
     });
@@ -285,29 +286,49 @@ function buildOfficialHeaders(path, cookie, body, authority = 'chat.mistral.ai')
 }
 
 /** 本地测试用的 http:// 通道 */
-function requestHttpLocal(origin, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, signal = null }) {
+function requestHttpLocal(origin, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, idleTimeoutMs = null, signal = null }) {
   return new Promise((resolve) => {
     const u = new URL(origin);
     const mod = u.protocol === 'https:' ? https : http;
     let settled = false;
+    let totalTimer = null;
+    let idleTimer = null;
     const finish = (val) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimeout(totalTimer);
+      clearTimeout(idleTimer);
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       resolve(val);
     };
+    const effectiveIdleMs = Number.isFinite(+idleTimeoutMs) && +idleTimeoutMs > 0
+      ? +idleTimeoutMs
+      : (timeoutMs > 0 ? Math.min(timeoutMs, 60_000) : 0);
+    const maxTotalMs = timeoutMs > 0 ? Math.max(timeoutMs, 600_000) : 0;
     const headers = buildOfficialHeaders(path, cookie, body, u.host);
-    const req = mod.request({
+    let req = null;
+    const resetIdle = () => {
+      clearTimeout(idleTimer);
+      if (effectiveIdleMs > 0 && !settled) {
+        idleTimer = setTimeout(() => {
+          try { req?.destroy(); } catch {}
+          finish({ status: -2, headers: {}, text: 'idle timeout' });
+        }, effectiveIdleMs);
+        idleTimer.unref?.();
+      }
+    };
+    req = mod.request({
       hostname: u.hostname,
       port: u.port || (u.protocol === 'https:' ? 443 : 80),
       path,
       method,
       headers,
     }, (res) => {
+      resetIdle();
       const dec = new StringDecoder('utf8');
       let text = '';
       res.on('data', (c) => {
+        resetIdle();
         if (onChunk) onChunk(c);
         text += typeof c === 'string' ? c : dec.write(c);
         if (text.length > maxRead) { try { req.destroy(); } catch {} }
@@ -315,44 +336,73 @@ function requestHttpLocal(origin, cookie, { path, method = 'GET', body = null, m
       res.on('end', () => { text += dec.end(); finish({ status: res.statusCode || 0, headers: res.headers || {}, text }); });
       res.on('error', (e) => finish({ status: -1, headers: {}, text: e.message }));
     });
-    const onAbort = () => { try { req.destroy(); } catch {} finish({ status: 499, headers: {}, text: 'aborted' }); };
+    const onAbort = () => { try { req?.destroy(); } catch {} finish({ status: 499, headers: {}, text: 'aborted' }); };
     if (signal) {
       if (signal.aborted) return onAbort();
       signal.addEventListener('abort', onAbort, { once: true });
     }
-    const timer = setTimeout(() => { try { req.destroy(); } catch {} finish({ status: -2, headers: {}, text: 'timeout' }); }, timeoutMs);
+    if (maxTotalMs > 0) {
+      totalTimer = setTimeout(() => { try { req?.destroy(); } catch {} finish({ status: -2, headers: {}, text: 'timeout' }); }, maxTotalMs);
+      totalTimer.unref?.();
+    }
+    resetIdle();
     req.on('error', (e) => finish({ status: -1, headers: {}, text: e.message }));
     req.end(body ?? undefined);
   });
 }
 
-function requestOn(client, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, signal = null }) {
+function requestOn(client, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, idleTimeoutMs = null, signal = null }) {
   return new Promise((resolve) => {
     let settled = false;
+    let totalTimer = null;
+    let idleTimer = null;
+    let req = null;
     const finish = (val) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimeout(totalTimer);
+      clearTimeout(idleTimer);
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       try { client.close(); } catch {}
       resolve(val);
     };
-    const onAbort = () => finish({ status: 499, headers: {}, text: 'aborted' });
+    const effectiveIdleMs = Number.isFinite(+idleTimeoutMs) && +idleTimeoutMs > 0
+      ? +idleTimeoutMs
+      : (timeoutMs > 0 ? Math.min(timeoutMs, 60_000) : 0);
+    const maxTotalMs = timeoutMs > 0 ? Math.max(timeoutMs, 600_000) : 0;
+    const forceAbortStream = (resObj) => {
+      try { req?.close?.(); } catch {}
+      try { client.destroy?.(); } catch {}
+      finish(resObj);
+    };
+    const resetIdle = () => {
+      clearTimeout(idleTimer);
+      if (effectiveIdleMs > 0 && !settled) {
+        idleTimer = setTimeout(() => forceAbortStream({ status: -2, headers: {}, text: 'idle timeout' }), effectiveIdleMs);
+        idleTimer.unref?.();
+      }
+    };
+    const onAbort = () => forceAbortStream({ status: 499, headers: {}, text: 'aborted' });
     if (signal) {
       if (signal.aborted) return onAbort();
       signal.addEventListener('abort', onAbort, { once: true });
     }
-    const timer = setTimeout(() => finish({ status: -2, headers: {}, text: 'timeout' }), timeoutMs);
+    if (maxTotalMs > 0) {
+      totalTimer = setTimeout(() => forceAbortStream({ status: -2, headers: {}, text: 'timeout' }), maxTotalMs);
+      totalTimer.unref?.();
+    }
+    resetIdle();
     client.on('error', (e) => finish({ status: -1, headers: {}, text: e.message }));
     const authority = new URL(upstreamOrigin).host;
-    const req = client.request({
+    req = client.request({
       ':path': path, ':method': method, ':authority': authority, ':scheme': 'https',
       ...buildOfficialHeaders(path, cookie, body, authority),
     });
     const dec = new StringDecoder('utf8');
     let status = 0, headers = {}, text = '', ended = false;
-    req.on('response', (h) => { status = h[':status']; headers = h; });
+    req.on('response', (h) => { resetIdle(); status = h[':status']; headers = h; });
     req.on('data', (c) => {
+      resetIdle();
       if (onChunk) onChunk(c);
       text += typeof c === 'string' ? c : dec.write(c);
       if (text.length > maxRead) { try { req.close(); } catch {} }
@@ -414,21 +464,21 @@ export async function request(cookie, opts) {
 /** 探测当前 cf_clearance + User-Agent 是否已通过 Cloudflare 盾 */
 export async function probeCloudflare(cookie = '', opts = {}) {
   const r = await request(cookie, {
-    path: '/api/trpc/user.session?batch=1&input=%7B%220%22%3A%7B%22json%22%3Anull%7D%7D',
+    path: '/work',
     method: 'GET',
     timeoutMs: opts.timeoutMs || 15000,
     proxy: opts.proxy,
     signal: opts.signal,
   });
   const cf = Boolean(r.cfChallenge || isCloudflareChallenge(r.status, r.headers, r.text));
-  const ok = !cf && r.status > 0 && r.status < 500;
+  const ok = !cf && r.status >= 200 && r.status < 400;
   return {
     ok,
     cfChallenged: cf,
     status: r.status,
     detail: cf
       ? '仍触发 Cloudflare 人机验证（请确认 cf_clearance 与浏览器 User-Agent 一致且出口 IP 未变）'
-      : (ok ? `已通过 Cloudflare（HTTP ${r.status}）` : `探测失败（HTTP ${r.status}: ${String(r.text || '').slice(0, 120)}）`),
+      : (ok ? `GET /work 已通过 Cloudflare（HTTP ${r.status}）` : `探测异常（HTTP ${r.status}: ${String(r.text || '').slice(0, 120)}）`),
   };
 }
 
