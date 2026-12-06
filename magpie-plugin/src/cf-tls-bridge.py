@@ -24,9 +24,16 @@ _sessions_lock = threading.Lock()
 _sessions = OrderedDict()
 
 
-def _get_session(cookie_str="", proxy=None):
+def _get_session(cookie_str="", proxy=None, reset=False):
     key = (hashlib.sha256(cookie_str.encode("utf-8", "ignore")).hexdigest()[:16], str(proxy or ""))
     with _sessions_lock:
+        if reset:
+            old = _sessions.pop(key, None)
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
         sess = _sessions.get(key)
         if sess is not None:
             _sessions.move_to_end(key)
@@ -101,7 +108,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         timeout_sec = float(payload.get("timeoutSec") or 180)
         proxies = {"http": proxy, "https": proxy} if proxy else None
 
-        sess = _get_session(str(req_headers.get("cookie") or ""), proxy)
+        sess = _get_session(str(req_headers.get("cookie") or ""), proxy, reset=bool(payload.get("resetSession")))
         up_resp = None
         try:
             data = body.encode("utf-8") if isinstance(body, str) else None

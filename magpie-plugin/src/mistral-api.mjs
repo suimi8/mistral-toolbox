@@ -352,7 +352,7 @@ async function ensureTlsBridge() {
   }
 }
 
-function requestViaTlsBridge(bridgePort, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, idleTimeoutMs = null, signal = null, proxy = null, userAgent = null, cfClearance = null }) {
+function requestViaTlsBridge(bridgePort, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, idleTimeoutMs = null, signal = null, proxy = null, userAgent = null, cfClearance = null, resetSession = false }) {
   return new Promise((resolve) => {
     const u = new URL(upstreamOrigin);
     const hdrs = buildOfficialHeaders(path, cookie, body, u.host, { userAgent, cfClearance });
@@ -378,6 +378,7 @@ function requestViaTlsBridge(bridgePort, cookie, { path, method = 'GET', body = 
       body: body ?? null,
       proxy: proxy || null,
       timeoutSec: Math.max(15, Math.ceil((Number(timeoutMs) || 180000) / 1000)),
+      resetSession: Boolean(resetSession),
     });
 
     let settled = false;
@@ -632,7 +633,10 @@ export async function request(cookie, opts) {
   // 优先走 Chrome TLS 指纹通道 (curl_cffi)，彻底根治 Node.js OpenSSL TLS 指纹触发 Cloudflare 403
   const bridgePort = await ensureTlsBridge();
   if (bridgePort) {
-    const br = tagCf(await requestViaTlsBridge(bridgePort, effectiveCookie, { ...wrapped, proxy }));
+    let br = tagCf(await requestViaTlsBridge(bridgePort, effectiveCookie, { ...wrapped, proxy }));
+    if (br.cfChallenge && !gotData && !signal?.aborted) {
+      br = tagCf(await requestViaTlsBridge(bridgePort, effectiveCookie, { ...wrapped, proxy, resetSession: true }));
+    }
     if (br.status === 499 || signal?.aborted) return br;
     if (br.status > 0) return br;
     if (gotData) return br;
