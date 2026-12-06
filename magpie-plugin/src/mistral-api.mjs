@@ -12,7 +12,10 @@
  *   - modelConfig（model_alias / reasoning_effort / temperature）映射
  *   - user.session / billing.budget tRPC 只读查询 & AbortSignal 中断传播
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import https from 'node:https';
 import { connect } from 'node:http2';
@@ -254,6 +257,196 @@ async function connectRoute(route, proxy) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const TLS_BRIDGE_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'cf-tls-bridge.py');
+let tlsBridgePort = null;
+let tlsBridgeProc = null;
+let tlsBridgeInitPromise = null;
+let tlsBridgeDisabled = false;
+
+export function stopTlsBridge() {
+  if (tlsBridgeProc) {
+    try { tlsBridgeProc.stdin?.end(); } catch {}
+    try { tlsBridgeProc.kill(); } catch {}
+  }
+  tlsBridgeProc = null;
+  tlsBridgePort = null;
+  tlsBridgeInitPromise = null;
+}
+
+export function getTlsBridgeStatus() {
+  return {
+    enabled: process.env.MISTRAL_DISABLE_CURL_CFFI !== '1' && !tlsBridgeDisabled,
+    running: Boolean(tlsBridgePort && tlsBridgeProc && !tlsBridgeProc.killed),
+    port: tlsBridgePort,
+    engine: 'curl_cffi (Chrome TLS)',
+  };
+}
+
+async function ensureTlsBridge() {
+  if (process.env.MISTRAL_DISABLE_CURL_CFFI === '1' || tlsBridgeDisabled) return null;
+  if (tlsBridgePort && tlsBridgeProc && !tlsBridgeProc.killed) return tlsBridgePort;
+  if (tlsBridgeInitPromise) return tlsBridgeInitPromise;
+  if (!existsSync(TLS_BRIDGE_SCRIPT)) { tlsBridgeDisabled = true; return null; }
+
+  tlsBridgeInitPromise = (async () => {
+    const pyBins = process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'];
+    for (const bin of pyBins) {
+      const port = await new Promise((resolve) => {
+        let settled = false;
+        const done = (val) => { if (!settled) { settled = true; resolve(val); } };
+        let child;
+        try {
+          child = spawn(bin, ['-u', TLS_BRIDGE_SCRIPT], {
+            stdio: ['pipe', 'pipe', 'ignore'],
+            windowsHide: true,
+          });
+        } catch {
+          return done(null);
+        }
+        const timer = setTimeout(() => {
+          try { child.kill(); } catch {}
+          done(null);
+        }, 5000);
+        timer.unref?.();
+
+        let buf = '';
+        child.stdout.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          const nl = buf.indexOf('\n');
+          if (nl >= 0) {
+            try {
+              const info = JSON.parse(buf.slice(0, nl).trim());
+              if (info?.port > 0) {
+                clearTimeout(timer);
+                tlsBridgeProc = child;
+                tlsBridgePort = info.port;
+                child.once('exit', () => {
+                  if (tlsBridgeProc === child) {
+                    tlsBridgeProc = null;
+                    tlsBridgePort = null;
+                  }
+                });
+                child.unref?.();
+                return done(info.port);
+              }
+            } catch {}
+          }
+        });
+        child.once('error', () => { clearTimeout(timer); done(null); });
+        child.once('exit', () => { clearTimeout(timer); done(null); });
+      });
+      if (port) {
+        console.log(`[TLS] 已启用 Chrome TLS 指纹通道 (curl_cffi @ 127.0.0.1:${port})`);
+        return port;
+      }
+    }
+    tlsBridgeDisabled = true;
+    return null;
+  })();
+
+  try {
+    return await tlsBridgeInitPromise;
+  } finally {
+    tlsBridgeInitPromise = null;
+  }
+}
+
+function requestViaTlsBridge(bridgePort, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, idleTimeoutMs = null, signal = null, proxy = null, userAgent = null, cfClearance = null }) {
+  return new Promise((resolve) => {
+    const u = new URL(upstreamOrigin);
+    const hdrs = buildOfficialHeaders(path, cookie, body, u.host, { userAgent, cfClearance });
+    // 仅在真正携带手动过盾 cf_clearance 时才透传对应 UA；否则让 curl_cffi impersonate="chrome" 保持原生一致的 Chrome 指纹与 UA
+    const hasManualCf = Boolean(cfClearance || cfClearanceState.cf_clearance);
+    if (!hasManualCf) {
+      delete hdrs['user-agent'];
+    }
+    delete hdrs['sec-ch-ua'];
+    delete hdrs['sec-ch-ua-mobile'];
+    delete hdrs['sec-ch-ua-platform'];
+    delete hdrs['sec-fetch-site'];
+    delete hdrs['sec-fetch-mode'];
+    delete hdrs['sec-fetch-dest'];
+    delete hdrs['accept'];
+    delete hdrs['accept-language'];
+    delete hdrs['content-length'];
+
+    const payload = JSON.stringify({
+      url: `${upstreamOrigin}${path}`,
+      method,
+      headers: hdrs,
+      body: body ?? null,
+      proxy: proxy || null,
+      timeoutSec: Math.max(15, Math.ceil((Number(timeoutMs) || 180000) / 1000)),
+    });
+
+    let settled = false;
+    let totalTimer = null;
+    let idleTimer = null;
+    let req = null;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(totalTimer);
+      clearTimeout(idleTimer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      resolve(val);
+    };
+    const effectiveIdleMs = Number.isFinite(+idleTimeoutMs) && +idleTimeoutMs > 0
+      ? +idleTimeoutMs
+      : (timeoutMs > 0 ? Math.min(timeoutMs, 60_000) : 0);
+    const maxTotalMs = timeoutMs > 0 ? Math.max(timeoutMs, 600_000) : 0;
+    const resetIdle = () => {
+      clearTimeout(idleTimer);
+      if (effectiveIdleMs > 0 && !settled) {
+        idleTimer = setTimeout(() => { try { req?.destroy(); } catch {} finish({ status: -2, headers: {}, text: 'idle timeout' }); }, effectiveIdleMs);
+        idleTimer.unref?.();
+      }
+    };
+    const onAbort = () => { try { req?.destroy(); } catch {} finish({ status: 499, headers: {}, text: 'aborted' }); };
+    if (signal) {
+      if (signal.aborted) return onAbort();
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (maxTotalMs > 0) {
+      totalTimer = setTimeout(() => { try { req?.destroy(); } catch {} finish({ status: -2, headers: {}, text: 'timeout' }); }, maxTotalMs);
+      totalTimer.unref?.();
+    }
+
+    req = http.request({
+      hostname: '127.0.0.1',
+      port: bridgePort,
+      path: '/request',
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(payload)),
+      },
+    }, (res) => {
+      resetIdle();
+      const upStatus = parseInt(String(res.headers['x-upstream-status'] || '0'), 10) || 0;
+      let upHeaders = {};
+      try {
+        const b64 = String(res.headers['x-upstream-headers'] || '');
+        if (b64) upHeaders = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+      } catch {}
+
+      const dec = new StringDecoder('utf8');
+      let text = '';
+      res.on('data', (c) => {
+        resetIdle();
+        if (onChunk) onChunk(c);
+        text += typeof c === 'string' ? c : dec.write(c);
+        if (text.length > maxRead) { try { req.destroy(); } catch {} }
+      });
+      res.on('end', () => { text += dec.end(); finish({ status: upStatus, headers: upHeaders, text }); });
+      res.on('error', (e) => finish({ status: -1, headers: {}, text: e.message }));
+    });
+    resetIdle();
+    req.on('error', (e) => finish({ status: -1, headers: {}, text: e.message }));
+    req.end(payload);
+  });
+}
 let preferredRoute = null;
 function routeOrder(proxy) {
   const pref = preferredRoute || (proxy ? 'proxy' : 'direct');
@@ -435,6 +628,16 @@ export async function request(cookie, opts) {
   const signal = opts?.signal || null;
   let gotData = false;
   const wrapped = { ...opts, onChunk: onChunk ? ((c) => { gotData = true; onChunk(c); }) : null };
+
+  // 优先走 Chrome TLS 指纹通道 (curl_cffi)，彻底根治 Node.js OpenSSL TLS 指纹触发 Cloudflare 403
+  const bridgePort = await ensureTlsBridge();
+  if (bridgePort) {
+    const br = tagCf(await requestViaTlsBridge(bridgePort, effectiveCookie, { ...wrapped, proxy }));
+    if (br.status === 499 || signal?.aborted) return br;
+    if (br.status > 0) return br;
+    if (gotData) return br;
+  }
+
   let last = { status: -1, headers: {}, text: '无可用路由' };
   for (const route of routeOrder(proxy)) {
     for (let attempt = 0; attempt < 2; attempt++) {
