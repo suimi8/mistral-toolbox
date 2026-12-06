@@ -301,6 +301,49 @@ export function createPoolEngine(options = {}) {
     return getCfClearanceStatus();
   };
 
+  const applyCfToAccounts = ({ cf_clearance, user_agent, proxy, emails = null } = {}) => {
+    if (!accountsFile || !existsSync(accountsFile)) {
+      throw new Error('未找到 accounts.json 文件');
+    }
+    const cur = getCfClearance();
+    const cf = String(cf_clearance ?? cur.cf_clearance ?? '').trim();
+    const ua = String(user_agent ?? cur.user_agent ?? '').trim();
+    const px = proxy !== undefined ? (String(proxy || '').trim() || null) : undefined;
+    if (!cf && !ua && px === undefined) {
+      throw new Error('请先配置 cf_clearance、user_agent 或 proxy');
+    }
+    const all = loadAccountsFile(accountsFile);
+    const filterSet = Array.isArray(emails) && emails.length ? new Set(emails) : null;
+    let updated = 0;
+    const now = new Date().toISOString();
+    for (const [email, rec] of Object.entries(all)) {
+      if (!rec || typeof rec !== 'object') continue;
+      if (filterSet && !filterSet.has(email)) continue;
+      if (cf) {
+        rec.cf_clearance = cf;
+        if (!rec.session || typeof rec.session !== 'object') rec.session = {};
+        if (!rec.session.cookies || typeof rec.session.cookies !== 'object') rec.session.cookies = {};
+        rec.session.cookies.cf_clearance = cf;
+      }
+      if (ua) {
+        rec.user_agent = ua;
+        if (!rec.session || typeof rec.session !== 'object') rec.session = {};
+        rec.session.user_agent = ua;
+      }
+      if (px !== undefined) {
+        rec.proxy = px;
+        if (!rec.session || typeof rec.session !== 'object') rec.session = {};
+        rec.session.proxy = px;
+      }
+      rec.cf_updated_at = now;
+      updated++;
+    }
+    writeFileSync(accountsFile, JSON.stringify(all, null, 2), 'utf8');
+    reloadPool('同步 CF 凭据到账号库');
+    console.log(`[CF 盾] 已将 cf_clearance / user_agent${px !== undefined ? ' / proxy' : ''} 同步写入 ${updated} 个现有账号`);
+    return { updated, total: Object.keys(all).length, cf_clearance: cf ? `${cf.slice(0, 10)}...` : null, user_agent: ua || null, proxy: px ?? null };
+  };
+
   const removeCfClearance = () => {
     clearCfClearance();
     if (cfClearanceFile && existsSync(cfClearanceFile)) {
@@ -1680,7 +1723,26 @@ export function createPoolEngine(options = {}) {
       }
       try {
         const status = saveCfClearance(body);
-        return jsonRes(200, { ok: true, ...status });
+        let applied = null;
+        if (body?.applyToAccounts === true && accountsFile && existsSync(accountsFile)) {
+          applied = applyCfToAccounts({
+            cf_clearance: status.configured ? getCfClearance().cf_clearance : '',
+            user_agent: status.userAgent,
+            proxy: body?.proxy !== undefined ? body.proxy : undefined,
+            emails: Array.isArray(body?.emails) ? body.emails : null,
+          });
+        }
+        return jsonRes(200, { ok: true, ...status, applied });
+      } catch (e) {
+        return jsonRes(400, { error: { message: e.message || String(e), type: 'invalid_request_error' } });
+      }
+    }
+    if (method === 'POST' && path === '/admin/cf-clearance/apply-accounts') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      try {
+        const res = applyCfToAccounts(body);
+        return jsonRes(200, { ok: true, ...res });
       } catch (e) {
         return jsonRes(400, { error: { message: e.message || String(e), type: 'invalid_request_error' } });
       }

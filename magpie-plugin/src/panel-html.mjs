@@ -192,6 +192,7 @@ export function renderPanelHtml() {
       <button type="button" id="btnCfManualNext" onclick="nextManualCf()" disabled>跳过 / 开下一个</button>
       <button type="button" class="btn-danger" id="btnCfManualStop" onclick="stopManualCf()" disabled>停止队列</button>
       <button type="button" id="btnTestCf" onclick="testCfClearance()">测试过盾状态</button>
+      <button type="button" class="btn-ok" id="btnApplyCfAll" onclick="applyCfToAllAccounts()">同步写入全部现有账号</button>
       <button type="button" onclick="clearCfClearance()">清除凭据</button>
     </div>
     <div id="cfManualStatus" class="muted" style="font-size:12px;margin:4px 0 8px"></div>
@@ -1038,9 +1039,10 @@ async function saveCfClearance() {
         if (payload.user_agent) el('cfUaInput').value = payload.user_agent;
       } catch {}
     }
-    const r = await api('/admin/cf-clearance', { method: 'POST', body: JSON.stringify(payload) });
+    const r = await api('/admin/cf-clearance', { method: 'POST', body: JSON.stringify({ ...payload, applyToAccounts: true }) });
     el('cfCookieInput').value = '';
-    toast.textContent = '已保存并生效：' + (r.cookiePreview || 'OK') + '（点击「测试过盾状态」可立即验证）';
+    const extra = r.applied ? ('，并已同步写入 ' + r.applied.updated + ' 个现有账号') : '';
+    toast.textContent = '已保存并生效：' + (r.cookiePreview || 'OK') + extra;
     toast.style.color = 'var(--ok)';
     await refreshCfStatus();
   } catch (e) {
@@ -1150,6 +1152,30 @@ async function stopManualCf() {
     el('cfToast').style.color = 'var(--muted)';
   } catch (e) {
     el('cfToast').textContent = '停止失败: ' + e.message;
+  }
+}
+
+async function applyCfToAllAccounts() {
+  const btn = el('btnApplyCfAll');
+  const toast = el('cfToast');
+  const proxy = (el('regProxy')?.value || '').trim();
+  const ua = (el('cfUaInput')?.value || '').trim() || navigator.userAgent || '';
+  btn.disabled = true;
+  toast.textContent = '正在将当前 cf_clearance / User-Agent / 代理同步写入全部现有账号...';
+  toast.style.color = 'var(--muted)';
+  try {
+    const r = await api('/admin/cf-clearance/apply-accounts', {
+      method: 'POST',
+      body: JSON.stringify({ user_agent: ua, ...(proxy ? { proxy } : {}) }),
+    });
+    toast.textContent = '✅ 已同步写入 ' + r.updated + ' / ' + r.total + ' 个现有账号并热刷新账号池！';
+    toast.style.color = 'var(--ok)';
+    await refreshStatus();
+  } catch (e) {
+    toast.textContent = '同步失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  } finally {
+    btn.disabled = false;
   }
 }
 
