@@ -181,7 +181,7 @@ export function renderPanelHtml() {
       <span id="cfBadge" class="badge badge-warn">未配置</span>
     </h2>
     <div id="cfAlert" class="muted" style="margin-bottom:10px;line-height:1.55">
-      遇到 <b>Cloudflare 403 / 人机验证</b> 时，点击 <b>「一键手动过盾」</b> 会自动弹出可见浏览器窗口让你手动完成验证；<b>不自动点击</b>，你过完当前窗口后自动提取保存 <code>cf_clearance</code> 与 <code>User-Agent</code> 并关闭，若设置了多次则<b>过了再自动开启下一个</b>。
+      遇到 <b>Cloudflare 403 / 人机验证</b> 时：点击 <b>「🚀 一键手动过盾」</b> 打开 <code>https://chat.mistral.ai/work</code>，<b>登录账户并随便发送一条消息即可解除风控放行</b>（若走桌面端脚本启动还会自动携带账号 Cookie 登录，并在过盾后自动保存 <code>cf_clearance</code>、关闭窗口、按顺序开启下一个）。
     </div>
     <div class="row" style="align-items:center">
       <button type="button" class="btn-primary" id="btnCfManualStart" onclick="startManualCf()">🚀 一键手动过盾</button>
