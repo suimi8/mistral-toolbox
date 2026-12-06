@@ -18,7 +18,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { loadAccountsFile, loadCardPool, parseCardLine, upsertAccountRecord } from './account-store.mjs';
 import { createMailboxClient } from './mailbox.mjs';
-import { fetchBudget, fetchSession } from './mistral-api.mjs';
+import { fetchBudget, fetchSession, getCfClearance } from './mistral-api.mjs';
 
 export const DEFAULT_PROMO_CODE = 'MISTRALVIBE';
 export const ADDRESSABLAB_UK = 'https://addresslab.net/zh/uk-address-generator/';
@@ -901,6 +901,11 @@ export async function registerAndEnroll({
     if (info?.budget) budget = info.budget;
   } catch {}
 
+  const globalCf = getCfClearance();
+  const accCfClearance = String(cookies?.cf_clearance || globalCf?.cf_clearance || '').trim() || null;
+  const accUserAgent = String(globalCf?.user_agent || UA).trim();
+  const mergedCookies = accCfClearance ? { ...cookies, cf_clearance: accCfClearance } : cookies;
+
   const rec = upsertAccountRecord({
     email: reg.email,
     password: reg.password,
@@ -919,7 +924,15 @@ export async function registerAndEnroll({
     valid: true,
     valid_checked_at: new Date().toISOString(),
     budget,
-    session: { cookies, saved_at: new Date().toISOString() },
+    cf_clearance: accCfClearance,
+    user_agent: accUserAgent,
+    proxy: proxy || null,
+    session: {
+      cookies: mergedCookies,
+      user_agent: accUserAgent,
+      proxy: proxy || null,
+      saved_at: new Date().toISOString(),
+    },
   }, null, { accountsFile, cookiesDir });
 
   try { await onEnrolled?.(rec); } catch {}

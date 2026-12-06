@@ -77,9 +77,9 @@ export function clearCfClearance() {
   cfClearanceState = { cf_clearance: '', user_agent: '', updated_at: null };
 }
 
-export function mergeCfCookie(cookie) {
+export function mergeCfCookie(cookie, overrideCf = '') {
   const base = String(cookie || '').trim();
-  const cf = cfClearanceState.cf_clearance;
+  const cf = String(overrideCf || cfClearanceState.cf_clearance || '').trim();
   if (!cf) return base;
   const parts = base
     ? base.split(';').map((p) => p.trim()).filter((p) => p && !/^cf_clearance=/i.test(p))
@@ -102,7 +102,8 @@ export function isCloudflareChallenge(status, headers = {}, text = '') {
   return false;
 }
 
-function currentUA() {
+function currentUA(overrideUa = '') {
+  if (overrideUa) return String(overrideUa).trim();
   if (cfClearanceState.cf_clearance && cfClearanceState.user_agent) {
     return cfClearanceState.user_agent;
   }
@@ -260,7 +261,7 @@ function routeOrder(proxy) {
   return [pref, ...all.filter((r) => r !== pref)];
 }
 
-function buildOfficialHeaders(path, cookie, body, authority = 'chat.mistral.ai') {
+function buildOfficialHeaders(path, cookie, body, authority = 'chat.mistral.ai', reqMeta = {}) {
   return {
     ...(path.startsWith('/api/trpc') ? {
       'x-trpc-source': 'nextjs-react',
@@ -280,13 +281,13 @@ function buildOfficialHeaders(path, cookie, body, authority = 'chat.mistral.ai')
     'sec-fetch-dest': 'empty',
     referer: `https://${authority}/work`,
     'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-    'user-agent': currentUA(),
-    cookie: mergeCfCookie(cookie),
+    'user-agent': currentUA(reqMeta?.userAgent),
+    cookie: mergeCfCookie(cookie, reqMeta?.cfClearance),
   };
 }
 
 /** 本地测试用的 http:// 通道 */
-function requestHttpLocal(origin, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, idleTimeoutMs = null, signal = null }) {
+function requestHttpLocal(origin, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, idleTimeoutMs = null, signal = null, userAgent = null, cfClearance = null }) {
   return new Promise((resolve) => {
     const u = new URL(origin);
     const mod = u.protocol === 'https:' ? https : http;
@@ -305,7 +306,7 @@ function requestHttpLocal(origin, cookie, { path, method = 'GET', body = null, m
       ? +idleTimeoutMs
       : (timeoutMs > 0 ? Math.min(timeoutMs, 60_000) : 0);
     const maxTotalMs = timeoutMs > 0 ? Math.max(timeoutMs, 600_000) : 0;
-    const headers = buildOfficialHeaders(path, cookie, body, u.host);
+    const headers = buildOfficialHeaders(path, cookie, body, u.host, { userAgent, cfClearance });
     let req = null;
     const resetIdle = () => {
       clearTimeout(idleTimer);
@@ -351,7 +352,7 @@ function requestHttpLocal(origin, cookie, { path, method = 'GET', body = null, m
   });
 }
 
-function requestOn(client, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, idleTimeoutMs = null, signal = null }) {
+function requestOn(client, cookie, { path, method = 'GET', body = null, maxRead = 8 * 1024 * 1024, onChunk = null, timeoutMs = 180000, idleTimeoutMs = null, signal = null, userAgent = null, cfClearance = null }) {
   return new Promise((resolve) => {
     let settled = false;
     let totalTimer = null;
@@ -396,7 +397,7 @@ function requestOn(client, cookie, { path, method = 'GET', body = null, maxRead 
     const authority = new URL(upstreamOrigin).host;
     req = client.request({
       ':path': path, ':method': method, ':authority': authority, ':scheme': 'https',
-      ...buildOfficialHeaders(path, cookie, body, authority),
+      ...buildOfficialHeaders(path, cookie, body, authority, { userAgent, cfClearance }),
     });
     const dec = new StringDecoder('utf8');
     let status = 0, headers = {}, text = '', ended = false;
@@ -420,7 +421,7 @@ function requestOn(client, cookie, { path, method = 'GET', body = null, maxRead 
 
 export async function request(cookie, opts) {
   detectClientProfile();
-  const effectiveCookie = mergeCfCookie(cookie);
+  const effectiveCookie = mergeCfCookie(cookie, opts?.cfClearance);
   const tagCf = (r) => {
     if (r && typeof r === 'object') r.cfChallenge = isCloudflareChallenge(r.status, r.headers, r.text);
     return r;
@@ -547,6 +548,8 @@ export async function newChat(cookie, text, productTypeOrOpts = 'work') {
     body: JSON.stringify({ 0: { json } }),
     signal: opts.signal || null,
     proxy: opts.proxy,
+    userAgent: opts.userAgent || null,
+    cfClearance: opts.cfClearance || null,
   });
   if (r.status !== 200) {
     const e = httpError('newChat', r);
@@ -583,6 +586,8 @@ export async function sendChat(cookie, {
   onDelta = null,
   signal = null,
   proxy = undefined,
+  userAgent = null,
+  cfClearance = null,
 } = {}) {
   const today = new Date().toISOString().slice(0, 10);
   const body = {
@@ -620,6 +625,8 @@ export async function sendChat(cookie, {
     body: JSON.stringify(body),
     signal,
     proxy,
+    userAgent,
+    cfClearance,
     onChunk: (c) => {
       sawChunk = true;
       acc += typeof c === 'string' ? c : dec.write(c);

@@ -368,6 +368,16 @@ export function createPoolEngine(options = {}) {
   };
   let webSearchMode = normalizeWebMode(options.webSearchMode) || readWebSearchModeFile() || 'auto';
   const exposeReasoning = !!options.exposeReasoning;
+  const streamKeepaliveGraceMs = options.streamKeepaliveGraceMs === 0 || options.streamKeepaliveGraceMs === false
+    ? 0
+    : (Number.isFinite(+options.streamKeepaliveGraceMs) && +options.streamKeepaliveGraceMs >= 0
+      ? Math.floor(+options.streamKeepaliveGraceMs)
+      : 2500);
+  const streamKeepaliveIntervalMs = options.streamKeepaliveIntervalMs === 0 || options.streamKeepaliveIntervalMs === false
+    ? 0
+    : (Number.isFinite(+options.streamKeepaliveIntervalMs) && +options.streamKeepaliveIntervalMs > 0
+      ? Math.floor(+options.streamKeepaliveIntervalMs)
+      : 10_000);
   const apiKeyArg = options.apiKey || null;
   const defaultProxy = options.proxy || undefined;
   if (defaultProxy) setChatProxy(defaultProxy);
@@ -489,7 +499,11 @@ export function createPoolEngine(options = {}) {
         const meta = allAccounts[cfgEmail];
         const cfgPro = meta?.pro === true;
         if (meta?.valid !== false && (!proOnly || cfgPro)) {
-          entries.push([cfgEmail, cookieOf(cfg), cfgPro]);
+          entries.push([cfgEmail, cookieOf(cfg), cfgPro, {
+            cfClearance: meta?.cf_clearance || cfg?.cf_clearance || cfg?.session?.cookies?.cf_clearance || '',
+            userAgent: meta?.user_agent || cfg?.user_agent || cfg?.session?.user_agent || '',
+            proxy: meta?.proxy || cfg?.proxy || cfg?.session?.proxy || '',
+          }]);
         }
       } catch (e) {
         console.log(`[警告] 读取配置 ${configFile} 失败: ${e.message}`);
@@ -503,20 +517,29 @@ export function createPoolEngine(options = {}) {
       if (!acc?.quota_error && computeAccountBalance(acc?.budget).isZero) { zeroSkipped++; continue; }
       const pro = acc?.pro === true;
       if (proOnly && !pro) { proSkipped++; continue; }
-      entries.push([email, cookieOf(acc), pro]);
+      entries.push([email, cookieOf(acc), pro, {
+        cfClearance: acc?.cf_clearance || acc?.session?.cookies?.cf_clearance || '',
+        userAgent: acc?.user_agent || acc?.session?.user_agent || '',
+        proxy: acc?.proxy || acc?.session?.proxy || '',
+      }]);
     }
 
     const prev = new Map(pool.map((a) => [a.cookie, a]));
     const next = [];
     const seen = new Set();
     const forceReset = reason === '手动刷新';
-    for (const [email, cookie, pro] of entries) {
+    for (const [email, cookie, pro, meta] of entries) {
       if (!cookie || seen.has(cookie)) continue;
       seen.add(cookie);
       const old = prev.get(cookie);
+      const extra = {
+        cfClearance: meta?.cfClearance || '',
+        userAgent: meta?.userAgent || '',
+        proxy: meta?.proxy || '',
+      };
       next.push(old
-        ? Object.assign(old, { email: email || old.email, pro, authFailed: false, blockedUntil: forceReset ? 0 : old.blockedUntil })
-        : { email: email || `acct${next.length + 1}`, cookie, blockedUntil: 0, pro, authFailed: false });
+        ? Object.assign(old, { email: email || old.email, pro, ...extra, authFailed: false, blockedUntil: forceReset ? 0 : old.blockedUntil })
+        : { email: email || `acct${next.length + 1}`, cookie, blockedUntil: 0, pro, ...extra, authFailed: false });
     }
     const added = next.filter((a) => !prev.has(a.cookie)).length;
     const removed = pool.length + added - next.length;
@@ -1116,11 +1139,17 @@ export function createPoolEngine(options = {}) {
       tried.add(acc.email);
 
       const m = {};
+      const accChatOpts = {
+        ...chatOpts,
+        ...(acc.userAgent ? { userAgent: acc.userAgent } : {}),
+        ...(acc.cfClearance ? { cfClearance: acc.cfClearance } : {}),
+        ...(acc.proxy ? { proxy: acc.proxy } : {}),
+      };
       const runFreshOnAcc = async (useConv) => (plan
         ? (useConv
-          ? await executeTurnPlan({ plan, messages, conv: useConv, acc, m, chatOpts })
-          : await executeTurnPlanFresh({ plan, messages, acc, m, flat: isNativeFollowUp, chatOpts }))
-        : await executeTurn({ messages, conv: useConv, acc, onDelta, onReasoningDelta, m, chatOpts }));
+          ? await executeTurnPlan({ plan, messages, conv: useConv, acc, m, chatOpts: accChatOpts })
+          : await executeTurnPlanFresh({ plan, messages, acc, m, flat: isNativeFollowUp, chatOpts: accChatOpts }))
+        : await executeTurn({ messages, conv: useConv, acc, onDelta, onReasoningDelta, m, chatOpts: accChatOpts }));
       const useConv = attempt === 0 ? conv : null;
       try {
         let r;
@@ -1333,6 +1362,21 @@ export function createPoolEngine(options = {}) {
 
     let committed = false;
     let sentContent = 0;
+    let lastSseWriteAt = 0;
+    let graceTimer = null;
+    let keepaliveTimer = null;
+    let streamEnded = false;
+
+    const clearStreamKeepalives = () => {
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+      if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
+    };
+
+    const safeSinkWrite = (chunk) => {
+      if (streamEnded || signal?.aborted) return;
+      lastSseWriteAt = Date.now();
+      sink.write(chunk);
+    };
 
     const commitStreamHeaders = () => {
       if (committed) return;
@@ -1343,7 +1387,23 @@ export function createPoolEngine(options = {}) {
         connection: 'keep-alive',
         'x-accel-buffering': 'no',
       });
-      sink.write(sse(completionChunk(model, { role: 'assistant', content: '' }, null, cid)));
+      safeSinkWrite(sse(completionChunk(model, { role: 'assistant', content: '' }, null, cid)));
+      if (streamKeepaliveIntervalMs > 0 && !keepaliveTimer && !streamEnded && !signal?.aborted) {
+        const minGap = Math.max(10, Math.floor(streamKeepaliveIntervalMs * 0.75));
+        keepaliveTimer = setInterval(() => {
+          if (streamEnded || signal?.aborted || !committed) {
+            clearStreamKeepalives();
+            return;
+          }
+          if (Date.now() - lastSseWriteAt < minGap) return;
+          try {
+            safeSinkWrite(': keep-alive\n\n');
+          } catch {
+            clearStreamKeepalives();
+          }
+        }, streamKeepaliveIntervalMs);
+        keepaliveTimer.unref?.();
+      }
     };
 
     try {
@@ -1387,30 +1447,48 @@ export function createPoolEngine(options = {}) {
         return;
       }
 
-      // 流式：预输出提交 —— 收到首个实际增量或 plan 完成后再下发 HTTP 200 头
+      // 流式：预输出提交 —— 收到首个实际增量、宽限保活窗口到期或 plan 完成后下发 HTTP 200 头与保活注释
       const streamFilter = !plan && (stop.length || maxTokens > 0)
         ? createStreamConstraintFilter({ stop, maxTokens })
         : null;
+
+      if (streamKeepaliveGraceMs > 0 && !signal?.aborted) {
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          if (streamEnded || signal?.aborted || committed) return;
+          commitStreamHeaders();
+          safeSinkWrite(': keep-alive\n\n');
+        }, streamKeepaliveGraceMs);
+        graceTimer.unref?.();
+      }
+      const onAbortKeepalive = () => clearStreamKeepalives();
+      if (signal) {
+        if (signal.aborted) clearStreamKeepalives();
+        else signal.addEventListener('abort', onAbortKeepalive, { once: true });
+      }
 
       const r = await runTurn({
         messages,
         convId,
         ...(plan ? { plan } : {}),
         chatOpts,
-        hasSentOutput: () => committed,
+        hasSentOutput: () => sentContent > 0,
         onReasoningDelta: (!plan && exposeReasoning) ? (rd) => {
           commitStreamHeaders();
           sentContent++;
-          sink.write(sse(completionChunk(model, { reasoning_content: rd }, null, cid)));
+          safeSinkWrite(sse(completionChunk(model, { reasoning_content: rd }, null, cid)));
         } : undefined,
         onDelta: plan ? undefined : (d) => {
           const emit = streamFilter ? streamFilter.push(d) : d;
           if (!emit) return;
           commitStreamHeaders();
           sentContent++;
-          sink.write(sse(completionChunk(model, { content: emit }, null, cid)));
+          safeSinkWrite(sse(completionChunk(model, { content: emit }, null, cid)));
         },
       });
+      streamEnded = true;
+      clearStreamKeepalives();
+      if (signal) signal.removeEventListener('abort', onAbortKeepalive);
       record(true, r.account, r);
       commitStreamHeaders();
 
@@ -1464,6 +1542,8 @@ export function createPoolEngine(options = {}) {
       sink.write('data: [DONE]\n\n');
       sink.end();
     } catch (e) {
+      streamEnded = true;
+      clearStreamKeepalives();
       console.log(`[反代错误] ${e.message}`);
       record(false, null, null, e.message);
       const { code, type } = errorHttpMeta(e);
