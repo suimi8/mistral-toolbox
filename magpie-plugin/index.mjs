@@ -787,6 +787,31 @@ export const MistralPoolPlugin = async (_input, options) => {
             };
           },
         },
+        {
+          type: 'oauth',
+          label: '🚀 一键打开 Mistral Pool 控制台面板（账号池 / 余额 / 过 CF 盾 / 注册）',
+          prompts: [],
+          async authorize() {
+            const dir = resolveRegDir(null);
+            const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
+            const base = normalizeBase(opts.baseURL || DEFAULT_BASE);
+            let key = opts.apiKey || '';
+            if (!key) {
+              try { key = readFileSync(join(dirname(accFile), 'proxy_key.txt'), 'utf8').trim(); } catch {}
+            }
+            const spawnOpts = { ...opts, poolStrategy: opts.poolStrategy || effectiveStrategy(), webSearchMode: opts.webSearchMode || effectiveWebSearchMode() };
+            await ensureUp(base, dir, opts.autoStart !== false, spawnOpts, key).catch(() => {});
+            const panelUrl = `${base}/panel${key ? `?key=${encodeURIComponent(key)}` : ''}`;
+            return {
+              url: panelUrl,
+              instructions: `已在浏览器打开 Mistral Pool 控制台：${panelUrl}`,
+              method: 'auto',
+              async callback() {
+                return { type: 'failed' };
+              },
+            };
+          },
+        },
       ],
 
       importFrom: '选择 accounts.json（自动导入全部有效 Pro 与 Free 账号）或浏览器导出的 cookies JSON/TXT',
@@ -1110,6 +1135,34 @@ export const MistralPoolPlugin = async (_input, options) => {
           });
           if (!args.dryRun && summary.enrolled > 0) await notifyReloadAfterEnroll(dirname(accFile));
           return JSON.stringify(summary, null, 2);
+        },
+      },
+      mistral_open_panel: {
+        description: '一键确保本地反代启动并在系统浏览器中打开 Mistral Pool 控制台面板（http://127.0.0.1:8799/panel）',
+        args: { type: 'object', properties: {} },
+        async execute() {
+          const dir = resolveRegDir(null);
+          const accFile = opts.accountsFile ? resolve(opts.accountsFile) : join(dir, 'accounts.json');
+          const base = normalizeBase(opts.baseURL || DEFAULT_BASE);
+          let key = opts.apiKey || '';
+          if (!key) {
+            try { key = readFileSync(join(dirname(accFile), 'proxy_key.txt'), 'utf8').trim(); } catch {}
+          }
+          const spawnOpts = { ...opts, poolStrategy: opts.poolStrategy || effectiveStrategy(), webSearchMode: opts.webSearchMode || effectiveWebSearchMode() };
+          const up = await ensureUp(base, dir, opts.autoStart !== false, spawnOpts, key).catch(() => false);
+          const panelUrl = `${base}/panel${key ? `?key=${encodeURIComponent(key)}` : ''}`;
+          try {
+            let child;
+            if (process.platform === 'win32') {
+              child = spawn('cmd', ['/c', 'start', '', panelUrl], { detached: true, stdio: 'ignore', windowsHide: true });
+            } else if (process.platform === 'darwin') {
+              child = spawn('open', [panelUrl], { detached: true, stdio: 'ignore' });
+            } else {
+              child = spawn('xdg-open', [panelUrl], { detached: true, stdio: 'ignore' });
+            }
+            child.unref?.();
+          } catch {}
+          return JSON.stringify({ ok: true, proxyUp: Boolean(up), url: panelUrl }, null, 2);
         },
       },
       mistral_pool_status: {

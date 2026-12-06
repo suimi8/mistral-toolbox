@@ -128,7 +128,7 @@ await test('插件 hooks 与双登录模式声明', async () => {
   assert.equal(directModels['mistral-large-4-0'].attachment, true);
   assert.deepEqual(directModels['mistral-large-4-0'].modalities, { input: ['text', 'image'] });
   assert.equal(hooks.auth.maxConcurrency, 6);
-  assert.equal(hooks.auth.methods.length, 3);
+  assert.equal(hooks.auth.methods.length, 4);
   assert.equal(hooks.auth.methods[2].type, 'oauth');
   assert.equal(hooks.auth.options?.[0]?.key, 'round_robin_all');
   assert.equal(hooks.auth.options?.[0]?.default, true);
