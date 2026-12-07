@@ -1,9 +1,12 @@
 {
   "name": "magpie-provider-mistral-pool",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "Magpie/OpenCode provider plugin: Mistral Le Chat dual-mode (reverse-proxy account pool + standalone direct cookie) with streaming, tools/Vibe bridge and quota windows",
   "type": "module",
   "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
   "files": [
     "index.mjs",
     "src",
