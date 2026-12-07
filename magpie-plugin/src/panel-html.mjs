@@ -153,8 +153,30 @@ export function renderPanelHtml() {
         <button id="wsOff" type="button" onclick="setWebSearchMode('off')">关闭</button>
       </div>
       <button type="button" id="btnCheckUpdate" onclick="checkPluginUpdate(true)">检查更新</button>
-      <button type="button" id="btnApplyUpdate" class="btn-ok" onclick="applyPluginUpdate()">一键在线更新</button>
+      <button type="button" id="btnApplyUpdate" class="btn-ok" style="display:none" onclick="openUpdateModal()">一键在线更新</button>
       <button type="button" onclick="reloadPool()">热刷新账号池</button>
+    </div>
+  </div>
+
+  <div id="updateModal" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9999;align-items:center;justify-content:center;padding:16px">
+    <div class="card" style="width:min(620px,96vw);margin:0;box-shadow:0 20px 50px rgba(0,0,0,.25)">
+      <h2 style="margin-bottom:10px">
+        <span id="updTitle">🚀 在线更新插件</span>
+        <button type="button" class="btn-sm" onclick="closeUpdateModal()">关闭</button>
+      </h2>
+      <div class="muted" style="font-size:12px;margin-bottom:8px">更新内容（Release Notes）</div>
+      <div id="updNotes" style="background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:10px 12px;max-height:180px;overflow-y:auto;font-size:12px;line-height:1.55;white-space:pre-wrap;margin-bottom:12px">正在加载更新说明...</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:4px">
+        <span id="updStep" class="muted">准备就绪（更新会完整保留 accounts.json 与全部本地数据）</span>
+        <strong id="updPct">0%</strong>
+      </div>
+      <div class="progress-wrap"><div class="progress-bar" id="updBar"></div></div>
+      <div class="logs" id="updLogs" style="height:120px;margin-bottom:12px">等待确认开始更新...</div>
+      <div class="row" style="margin-bottom:0;justify-content:flex-end">
+        <button type="button" onclick="closeUpdateModal()">取消 / 关闭</button>
+        <button type="button" class="btn-primary" id="btnStartModalUpdate" onclick="startModalUpdate()">开始在线更新</button>
+        <button type="button" class="btn-ok" id="btnRestartAfterUpdate" style="display:none" onclick="restartAfterUpdate()">立即重启生效</button>
+      </div>
     </div>
   </div>
 
@@ -1231,6 +1253,85 @@ async function clearCfClearance() {
 }
 
 let latestUpdateInfo = null;
+let updatePollTimer = null;
+
+function openUpdateModal() {
+  const modal = el('updateModal');
+  modal.style.display = 'flex';
+  const cur = latestUpdateInfo?.currentVersion || '?';
+  const next = latestUpdateInfo?.latestVersion || '?';
+  el('updTitle').textContent = '🚀 在线更新插件（v' + cur + ' → v' + next + '）';
+  el('updNotes').textContent = (latestUpdateInfo?.releaseNotes || '').trim() || '暂无详细更新说明，点击下方「开始在线更新」即可升级。';
+  el('updStep').textContent = '准备就绪（更新会完整保留 accounts.json 与全部本地数据）';
+  el('updPct').textContent = '0%';
+  el('updBar').style.width = '0%';
+  el('updLogs').textContent = '等待点击「开始在线更新」...';
+  el('btnStartModalUpdate').style.display = '';
+  el('btnStartModalUpdate').disabled = false;
+  el('btnStartModalUpdate').textContent = '开始在线更新';
+  el('btnRestartAfterUpdate').style.display = 'none';
+}
+
+function closeUpdateModal() {
+  el('updateModal').style.display = 'none';
+  if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
+}
+
+function renderUpdateProgress(st) {
+  if (!st) return;
+  const pct = Math.max(0, Math.min(100, Number(st.percent) || 0));
+  el('updBar').style.width = pct + '%';
+  el('updPct').textContent = pct + '%';
+  el('updStep').textContent = st.message || st.step || '';
+  if (Array.isArray(st.logs) && st.logs.length) {
+    const box = el('updLogs');
+    box.textContent = st.logs.join('\\n');
+    box.scrollTop = box.scrollHeight;
+  }
+  if (st.status === 'completed') {
+    if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
+    el('btnStartModalUpdate').style.display = 'none';
+    el('btnRestartAfterUpdate').style.display = '';
+    el('btnApplyUpdate').textContent = '已更新到 v' + (st.updatedVersion || '');
+  } else if (st.status === 'failed') {
+    if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
+    el('btnStartModalUpdate').disabled = false;
+    el('btnStartModalUpdate').textContent = '重试在线更新';
+  }
+}
+
+async function startModalUpdate() {
+  const btn = el('btnStartModalUpdate');
+  btn.disabled = true;
+  btn.textContent = '正在更新...';
+  try {
+    const initRes = await api('/admin/update/apply', {
+      method: 'POST',
+      body: JSON.stringify({ async: true, downloadUrl: latestUpdateInfo?.downloadUrl || null }),
+    });
+    renderUpdateProgress(initRes);
+    if (updatePollTimer) clearInterval(updatePollTimer);
+    updatePollTimer = setInterval(async () => {
+      try {
+        const st = await api('/admin/update/status');
+        renderUpdateProgress(st);
+      } catch {}
+    }, 250);
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = '重试在线更新';
+    el('updStep').textContent = '更新失败: ' + e.message;
+  }
+}
+
+async function restartAfterUpdate() {
+  const btn = el('btnRestartAfterUpdate');
+  btn.disabled = true;
+  btn.textContent = '正在重启...';
+  try { await api('/admin/update/restart', { method: 'POST', body: '{}' }); } catch {}
+  el('updStep').textContent = '反代正在重启，2 秒后自动刷新页面...';
+  setTimeout(() => location.reload(), 2000);
+}
 
 async function checkPluginUpdate(showAlert = false) {
   const btn = el('btnCheckUpdate');
@@ -1242,11 +1343,12 @@ async function checkPluginUpdate(showAlert = false) {
     latestUpdateInfo = info;
     if (info.currentVersion) el('verBadge').textContent = 'v' + info.currentVersion;
     if (info.hasUpdate && info.latestVersion) {
+      applyBtn.style.display = '';
       applyBtn.textContent = '升级到 v' + info.latestVersion;
       btn.textContent = '发现新版 v' + info.latestVersion;
-      if (showAlert) alert('发现新版本 v' + info.latestVersion + '（当前 v' + info.currentVersion + '），点击「升级到 v' + info.latestVersion + '」即可一键在线更新！');
+      if (showAlert) openUpdateModal();
     } else {
-      applyBtn.textContent = '一键在线更新';
+      applyBtn.style.display = 'none';
       btn.textContent = '已是最新 (v' + info.currentVersion + ')';
       if (showAlert) alert('当前已是最新版本 v' + info.currentVersion);
     }
@@ -1255,29 +1357,6 @@ async function checkPluginUpdate(showAlert = false) {
     if (showAlert) alert('检查更新失败: ' + e.message);
   } finally {
     btn.disabled = false;
-  }
-}
-
-async function applyPluginUpdate() {
-  const ver = latestUpdateInfo?.latestVersion || '最新版';
-  if (!confirm('确认从 GitHub 在线下载并更新插件到 ' + ver + '？（账号库 accounts.json、卡池、Token 与过盾凭据会完整保留）')) return;
-  const applyBtn = el('btnApplyUpdate');
-  applyBtn.disabled = true;
-  applyBtn.textContent = '正在下载更新...';
-  try {
-    const r = await api('/admin/update/apply', {
-      method: 'POST',
-      body: JSON.stringify({ downloadUrl: latestUpdateInfo?.downloadUrl || null }),
-    });
-    applyBtn.textContent = '已更新到 v' + r.updatedVersion;
-    if (confirm('已成功更新到 v' + r.updatedVersion + '（更新文件: ' + (r.updatedFiles || []).join(', ') + '）。是否立即重启反代服务并刷新页面？')) {
-      try { await api('/admin/update/restart', { method: 'POST', body: '{}' }); } catch {}
-      setTimeout(() => location.reload(), 2000);
-    }
-  } catch (e) {
-    applyBtn.disabled = false;
-    applyBtn.textContent = '重试在线更新';
-    alert('在线更新失败: ' + e.message);
   }
 }
 

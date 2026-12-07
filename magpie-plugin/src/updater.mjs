@@ -149,11 +149,16 @@ export async function applyPluginUpdate({
   downloadUrl = null,
   fetchFn = globalThis.fetch,
   timeoutMs = 60000,
+  onProgress = null,
 } = {}) {
+  const emit = (step, percent, message, extra = {}) => {
+    try { onProgress?.({ step, percent, message, ...extra }); } catch {}
+  };
   const previousVersion = getLocalPluginVersion(pluginDir);
   let targetUrl = downloadUrl;
   let expectedVersion = null;
   if (!targetUrl) {
+    emit('check', 10, '正在检查 GitHub 最新版本信息...');
     const info = await checkForPluginUpdate({ pluginDir, repo, fetchFn, timeoutMs: 15000 });
     targetUrl = info.downloadUrl || `https://codeload.github.com/${repo}/zip/refs/heads/main`;
     expectedVersion = info.latestVersion;
@@ -163,6 +168,7 @@ export async function applyPluginUpdate({
   try {
     const zipPath = join(tmp, 'update.zip');
     const extractDir = join(tmp, 'extracted');
+    emit('download', 25, `正在下载更新包 ${expectedVersion ? `v${expectedVersion}` : ''}...`);
     const res = await fetchFn(targetUrl, {
       headers: { 'user-agent': `magpie-provider-mistral-pool/${previousVersion}` },
       redirect: 'follow',
@@ -176,6 +182,10 @@ export async function applyPluginUpdate({
       throw new Error(`更新包体积异常（${buf.length} 字节）`);
     }
     writeFileSync(zipPath, buf);
+    emit('extract', 60, `下载完成（${(buf.length / 1024).toFixed(1)} KB），正在解压更新包...`, {
+      downloadedBytes: buf.length,
+      totalBytes: buf.length,
+    });
 
     const fsMod = await import('node:fs');
     fsMod.mkdirSync(extractDir, { recursive: true });
@@ -186,6 +196,7 @@ export async function applyPluginUpdate({
       throw new Error('更新包内未找到有效的 magpie-plugin 目录结构');
     }
 
+    emit('copy', 80, '正在覆盖更新插件代码（完整保留 accounts.json 等本地数据）...');
     const updatedFiles = [];
     for (const item of SAFE_UPDATE_ITEMS) {
       const from = join(srcRoot, item);
@@ -196,6 +207,7 @@ export async function applyPluginUpdate({
     }
 
     const updatedVersion = getLocalPluginVersion(pluginDir) || expectedVersion || previousVersion;
+    emit('done', 100, `更新完成：v${previousVersion} → v${updatedVersion}`);
     return {
       ok: true,
       previousVersion,

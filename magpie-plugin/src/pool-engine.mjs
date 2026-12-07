@@ -435,6 +435,56 @@ export function createPoolEngine(options = {}) {
 
   const conversations = new Map();
   const regJobs = new Map();
+  let updateStatus = {
+    status: 'idle',
+    step: 'idle',
+    percent: 0,
+    message: '',
+    logs: [],
+    previousVersion: getLocalPluginVersion(options.pluginDir || undefined),
+    updatedVersion: null,
+    updatedFiles: [],
+    error: null,
+  };
+
+  async function runUpdateApply(body = {}) {
+    updateStatus = {
+      status: 'running',
+      step: 'start',
+      percent: 5,
+      message: '正在准备在线更新...',
+      logs: ['[更新] 开始检查并下载更新包...'],
+      previousVersion: getLocalPluginVersion(options.pluginDir || undefined),
+      updatedVersion: null,
+      updatedFiles: [],
+      error: null,
+    };
+    try {
+      const res = await applyPluginUpdate({
+        pluginDir: options.pluginDir || undefined,
+        repo: options.updateRepo || undefined,
+        downloadUrl: body?.downloadUrl || undefined,
+        fetchFn: options.updateFetch || undefined,
+        onProgress: (p) => {
+          updateStatus.step = p.step || updateStatus.step;
+          updateStatus.percent = p.percent ?? updateStatus.percent;
+          updateStatus.message = p.message || updateStatus.message;
+          if (p.message) updateStatus.logs.push(`[${p.percent ?? 0}%] ${p.message}`);
+        },
+      });
+      updateStatus.status = 'completed';
+      updateStatus.percent = 100;
+      updateStatus.updatedVersion = res.updatedVersion;
+      updateStatus.updatedFiles = res.updatedFiles || [];
+      return res;
+    } catch (e) {
+      updateStatus.status = 'failed';
+      updateStatus.error = e.message || String(e);
+      updateStatus.message = `更新失败: ${updateStatus.error}`;
+      updateStatus.logs.push(`[错误] ${updateStatus.error}`);
+      throw e;
+    }
+  }
   const oauthSessions = new Map();
   const usageSeenChars = new Map();
   let usageLog = [];
@@ -1854,16 +1904,20 @@ export function createPoolEngine(options = {}) {
         return jsonRes(500, { ok: false, error: { message: e.message || String(e), type: 'update_check_error' } });
       }
     }
+    if (method === 'GET' && path === '/admin/update/status') {
+      return jsonRes(200, { ok: true, ...updateStatus });
+    }
     if (method === 'POST' && path === '/admin/update/apply') {
       let body = {};
       try { body = await readJsonBody(); } catch {}
+      if (body?.async === true) {
+        if (updateStatus.status !== 'running') {
+          runUpdateApply(body).catch(() => {});
+        }
+        return jsonRes(202, { ok: true, async: true, ...updateStatus });
+      }
       try {
-        const res = await applyPluginUpdate({
-          pluginDir: options.pluginDir || undefined,
-          repo: options.updateRepo || undefined,
-          downloadUrl: body?.downloadUrl || undefined,
-          fetchFn: options.updateFetch || undefined,
-        });
+        const res = await runUpdateApply(body);
         return jsonRes(200, res);
       } catch (e) {
         return jsonRes(500, { ok: false, error: { message: e.message || String(e), type: 'update_apply_error' } });
