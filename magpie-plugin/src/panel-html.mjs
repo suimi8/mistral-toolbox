@@ -199,6 +199,7 @@ export function renderPanelHtml() {
       <button type="button" onclick="clearCfClearance()">清除凭据</button>
     </div>
     <div id="cfManualStatus" class="muted" style="font-size:12px;margin:4px 0 8px"></div>
+    <div id="cfTlsStatus" class="muted" style="font-size:12px;margin:2px 0 6px"></div>
     <details style="margin-top:6px">
       <summary class="muted" style="cursor:pointer;font-size:12px">备用：手动粘贴 cf_clearance / User-Agent（无图形桌面或远程时使用）</summary>
       <div class="row" style="margin-top:8px">
@@ -1000,6 +1001,14 @@ async function refreshCfStatus() {
       badge.className = 'badge badge-warn';
       card.style.borderColor = '#fed7aa';
       card.style.background = '#fffbf5';
+    }
+    if (cf.tlsBridge) {
+      const tb = cf.tlsBridge;
+      el('cfTlsStatus').innerHTML = tb.running
+        ? '<span style="color:var(--ok)">✅ Chrome TLS 指纹通道已启用（' + esc(tb.engine) + ' @ 127.0.0.1:' + tb.port + '）</span>'
+        : (tb.enabled
+          ? '<span style="color:var(--muted)">⏳ Chrome TLS 通道待命（首次请求自动拉起 ' + esc(tb.engine) + '）</span>'
+          : '<span style="color:var(--err)">⚠️ 未检测到 Python curl_cffi，当前走 Node OpenSSL 易触发 CF 盾（建议执行 pip install curl_cffi）</span>');
     }
     if (cf.userAgent && !el('cfUaInput').value) {
       el('cfUaInput').value = cf.userAgent;

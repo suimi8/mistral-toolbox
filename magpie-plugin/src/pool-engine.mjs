@@ -23,6 +23,7 @@ import {
   clearCfClearance,
   parseCfClearanceInput,
   probeCloudflare,
+  getTlsBridgeStatus,
 } from './mistral-api.mjs';
 import { batchRegister, upgradeExistingAccounts } from './registrar.mjs';
 import { loadTokensFile, saveTokensFile, testFeimaoTokens } from './mailbox.mjs';
@@ -276,6 +277,7 @@ export function createPoolEngine(options = {}) {
       lastChallengeMsg: lastCfChallengeMsg,
       targetUrl: 'https://chat.mistral.ai/work',
       file: cfClearanceFile,
+      tlsBridge: getTlsBridgeStatus(),
     };
   };
 
@@ -1245,6 +1247,8 @@ export function createPoolEngine(options = {}) {
 
         conversations.set(key, r.conv);
         usageSeenChars.set(key, promptChars);
+        lastCfChallengeAt = null;
+        lastCfChallengeMsg = null;
         scheduleAccountBalanceRefresh(acc.email, acc);
         return {
           text: r.text,

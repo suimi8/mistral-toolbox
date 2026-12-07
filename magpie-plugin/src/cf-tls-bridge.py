@@ -22,9 +22,12 @@ from curl_cffi import requests
 
 _sessions_lock = threading.Lock()
 _sessions = OrderedDict()
+_profile_seq = 0
+_PROFILES = ["chrome", "chrome142", "chrome136", "chrome131"]
 
 
 def _get_session(cookie_str="", proxy=None, reset=False):
+    global _profile_seq
     key = (hashlib.sha256(cookie_str.encode("utf-8", "ignore")).hexdigest()[:16], str(proxy or ""))
     with _sessions_lock:
         if reset:
@@ -34,11 +37,16 @@ def _get_session(cookie_str="", proxy=None, reset=False):
                     old.close()
                 except Exception:
                     pass
+            _profile_seq += 1
         sess = _sessions.get(key)
         if sess is not None:
             _sessions.move_to_end(key)
             return sess
-        sess = requests.Session(impersonate="chrome")
+        profile = _PROFILES[_profile_seq % len(_PROFILES)]
+        try:
+            sess = requests.Session(impersonate=profile)
+        except Exception:
+            sess = requests.Session(impersonate="chrome")
         _sessions[key] = sess
         if len(_sessions) > 64:
             _, old = _sessions.popitem(last=False)
