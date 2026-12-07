@@ -3572,6 +3572,26 @@ await test('动态额度自动刷新写回 accounts.json & 在线检查更新/�
     assert.equal(app.updatedVersion, '1.7.0');
     assert.equal(readFileSync(join(pluginDir, 'index.mjs'), 'utf8'), '// new-v1.7.0');
     assert.equal(readFileSync(join(pluginDir, 'accounts.json'), 'utf8'), '{"keep":"me"}');
+
+    // 验证跨进程注册任务状态可见性与全局 /admin/register/stop 停止信号
+    const engOther = createPoolEngine({ accountsFile: accFile });
+    writeFileSync(join(tmpDir, 'reg_job_state.json'), JSON.stringify({
+      id: 'reg-cross-proc-1',
+      status: 'running',
+      count: 10,
+      completed: 3,
+      enrolled: 3,
+      pro: 1,
+      free: 2,
+      failed: 0,
+      logs: ['[REG] cross-process running'],
+      updatedAt: new Date().toISOString(),
+    }), 'utf8');
+    const jobsRes = await (await engOther.handleFetch('http://x/admin/register')).json();
+    assert.ok(jobsRes.jobs.some((j) => j.id === 'reg-cross-proc-1' && j.status === 'running'));
+    const stopAllRes = await (await engOther.handleFetch('http://x/admin/register/stop', { method: 'POST', body: '{}' })).json();
+    assert.equal(stopAllRes.ok, true);
+    assert.equal(existsSync(join(tmpDir, 'reg_job_stop.json')), true);
   } finally {
     setRequestTransport(null);
     try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}

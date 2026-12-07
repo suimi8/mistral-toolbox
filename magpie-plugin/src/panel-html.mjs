@@ -259,7 +259,7 @@ export function renderPanelHtml() {
     </div>
     <div class="row">
       <label class="checkline">
-        <input type="checkbox" id="untilExhaust" checked onchange="syncExhaustUI()" />
+        <input type="checkbox" id="untilExhaust" onchange="syncExhaustUI()" />
         <strong>以邮箱创建不出来停止（持续注册直到肥猫猫 Token 与游客额度都无法再建新邮箱）</strong>
       </label>
       <label class="checkline">
@@ -269,7 +269,7 @@ export function renderPanelHtml() {
     </div>
     <div class="row">
       <button type="button" class="btn-primary" id="btnStartReg" onclick="startReg()">开始自动注册</button>
-      <button type="button" class="btn-danger" id="btnStopReg" onclick="stopReg()" disabled>停止注册</button>
+      <button type="button" class="btn-danger" id="btnStopReg" onclick="stopReg()">停止注册</button>
       <button type="button" onclick="upgradeFree()" id="btnUpgradeFree" title="使用卡池把现有 Free 账号批量升级 Pro">把现有 Free 账号升 Pro</button>
       <span id="jobCounters" class="muted"></span>
     </div>
@@ -609,6 +609,14 @@ async function refreshStatus() {
     if (initialEnrolledSnapshot == null) initialEnrolledSnapshot = acc.accounts?.length || 0;
     renderLowBalance();
     renderAccounts();
+    try {
+      const jList = await api('/admin/register');
+      const latest = (jList.jobs || [])[0];
+      if (latest && latest.status === 'running' && activeJobId !== latest.id) {
+        renderJob(latest);
+        beginPolling(latest.id);
+      }
+    } catch {}
   } catch (e) {
     el('healthBadge').textContent = '连接失败: ' + e.message;
     el('healthBadge').className = 'badge badge-err';
@@ -842,7 +850,7 @@ function renderJob(j) {
   el('jobBadge').textContent = stTxt;
   el('jobBadge').className = 'badge ' + stCls;
   el('btnStartReg').disabled = j.status === 'running';
-  el('btnStopReg').disabled = j.status !== 'running';
+  el('btnStopReg').disabled = false;
 
   const targetTxt = j.untilMailboxExhausted ? '直到邮箱耗尽' : (j.count + ' 个');
   el('jobCounters').textContent = '目标: ' + targetTxt + ' · 已处理 ' + j.completed + ' · 入池 ' + j.enrolled + '（Pro ' + j.pro + ' / Free ' + j.free + '）· 失败 ' + j.failed;
@@ -941,10 +949,13 @@ async function upgradeFree() {
 }
 
 async function stopReg() {
-  if (!activeJobId) return;
   try {
-    const res = await api('/admin/register/' + encodeURIComponent(activeJobId) + '/stop', { method: 'POST', body: '{}' });
-    renderJob(res.job || res);
+    const url = activeJobId
+      ? ('/admin/register/' + encodeURIComponent(activeJobId) + '/stop')
+      : '/admin/register/stop';
+    const res = await api(url, { method: 'POST', body: '{}' });
+    if (res.job) renderJob(res.job);
+    else el('jobStopReason').textContent = '已发送停止全部后台注册任务信号';
   } catch (e) {
     alert('停止失败: ' + e.message);
   }

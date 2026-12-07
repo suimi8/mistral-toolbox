@@ -1958,6 +1958,10 @@ export function createPoolEngine(options = {}) {
     if (method === 'GET' && path === '/admin/register') {
       return jsonRes(200, { jobs: listRegistrationJobs() });
     }
+    if (method === 'POST' && path === '/admin/register/stop') {
+      const stopped = stopAllRegistrationJobs();
+      return jsonRes(200, { ok: true, stoppedCount: stopped.length, job: stopped[0] || listRegistrationJobs()[0] || null });
+    }
     if (method === 'POST' && path.startsWith('/admin/register/') && path.endsWith('/stop')) {
       const id = decodeURIComponent(path.slice('/admin/register/'.length, -'/stop'.length));
       const job = stopRegistrationJob(id);
@@ -2345,25 +2349,104 @@ export function createPoolEngine(options = {}) {
   }
 
   const snapJob = ({ _promise, _ctl, ...rest }) => rest;
+  const regStateFile = baseDir ? join(baseDir, 'reg_job_state.json') : null;
+  const regStopFile = baseDir ? join(baseDir, 'reg_job_stop.json') : null;
+
+  const writeSharedRegJob = (job) => {
+    if (!regStateFile || !job) return;
+    try {
+      const payload = { ...snapJob(job), pid: process.pid, updatedAt: new Date().toISOString() };
+      writeFileSync(regStateFile, JSON.stringify(payload, null, 2), 'utf8');
+    } catch {}
+  };
+
+  const readSharedRegJob = () => {
+    if (!regStateFile || !existsSync(regStateFile)) return null;
+    try {
+      const j = JSON.parse(readFileSync(regStateFile, 'utf8'));
+      if (!j || !j.id) return null;
+      if (j.status === 'running') {
+        const ageMs = Date.now() - Date.parse(j.updatedAt || j.startedAt || '');
+        if (Number.isFinite(ageMs) && ageMs > 180_000) {
+          j.status = 'stopped';
+          j.stopReason = j.stopReason || '后台进程已退出或超时中断';
+        }
+      }
+      return j;
+    } catch {
+      return null;
+    }
+  };
+
+  const writeSharedRegStop = (id = '*') => {
+    if (!regStopFile) return;
+    try {
+      writeFileSync(regStopFile, JSON.stringify({ id: String(id || '*'), requestedAt: new Date().toISOString() }), 'utf8');
+    } catch {}
+  };
 
   function listRegistrationJobs() {
-    return [...regJobs.values()].map(snapJob).reverse();
+    const local = [...regJobs.values()].map(snapJob).reverse();
+    const shared = readSharedRegJob();
+    if (shared && !local.some((x) => x.id === shared.id)) {
+      local.unshift(shared);
+    }
+    return local;
   }
 
   function getRegistrationJob(id) {
-    const j = regJobs.get(String(id || ''));
-    return j ? snapJob(j) : null;
+    const sid = String(id || '');
+    const j = regJobs.get(sid);
+    if (j) return snapJob(j);
+    const shared = readSharedRegJob();
+    return shared && shared.id === sid ? shared : null;
   }
 
   function stopRegistrationJob(id) {
-    const j = regJobs.get(String(id || ''));
-    if (!j) return null;
+    const sid = String(id || '');
+    writeSharedRegStop(sid || '*');
+    const j = regJobs.get(sid);
+    if (!j) {
+      const shared = readSharedRegJob();
+      if (shared && (sid === '*' || shared.id === sid) && shared.status === 'running') {
+        shared.stopRequested = true;
+        shared.stopReason = '已发送跨进程停止信号，正在收尾停止...';
+        try { writeFileSync(regStateFile, JSON.stringify(shared, null, 2), 'utf8'); } catch {}
+        return shared;
+      }
+      return null;
+    }
     j.stopRequested = true;
     if (j.status === 'running') {
       j.stopReason = '正在停止（等待当前进行中的请求收尾）...';
       try { j._ctl?.abort(); } catch {}
+      writeSharedRegJob(j);
     }
     return snapJob(j);
+  }
+
+  function stopAllRegistrationJobs() {
+    writeSharedRegStop('*');
+    const stopped = [];
+    for (const j of regJobs.values()) {
+      if (j.status === 'running') {
+        j.stopRequested = true;
+        j.stopReason = '正在停止（等待当前进行中的请求收尾）...';
+        try { j._ctl?.abort(); } catch {}
+        writeSharedRegJob(j);
+        stopped.push(snapJob(j));
+      }
+    }
+    if (!stopped.length) {
+      const shared = readSharedRegJob();
+      if (shared && shared.status === 'running') {
+        shared.stopRequested = true;
+        shared.stopReason = '已发送停止信号，正在停止...';
+        try { writeFileSync(regStateFile, JSON.stringify(shared, null, 2), 'utf8'); } catch {}
+        stopped.push(shared);
+      }
+    }
+    return stopped;
   }
 
   function getTokensInfo() {
@@ -2491,11 +2574,28 @@ export function createPoolEngine(options = {}) {
       const oldest = regJobs.keys().next().value;
       regJobs.delete(oldest);
     }
+    try { if (regStopFile && existsSync(regStopFile)) unlinkSync(regStopFile); } catch {}
+    writeSharedRegJob(job);
 
     const pushLog = (phase, msg) => {
       job.logs.push(`[${phase}] ${msg}`);
       if (job.logs.length > 250) job.logs.shift();
+      writeSharedRegJob(job);
     };
+
+    const stopWatchTimer = setInterval(() => {
+      if (job.status !== 'running' || ctl.signal.aborted || !regStopFile || !existsSync(regStopFile)) return;
+      try {
+        const s = JSON.parse(readFileSync(regStopFile, 'utf8'));
+        if (s && (s.id === '*' || s.id === job.id)) {
+          job.stopRequested = true;
+          job.stopReason = '已收到停止指令，正在中断...';
+          try { ctl.abort(); } catch {}
+          writeSharedRegJob(job);
+        }
+      } catch {}
+    }, 400);
+    stopWatchTimer.unref?.();
 
     const runPromise = (async () => {
       try {
@@ -2541,6 +2641,7 @@ export function createPoolEngine(options = {}) {
               } else if (p.last && !p.last.ok) {
                 job.failed++;
               }
+              writeSharedRegJob(job);
             },
           });
         if (!params.dryRun) reloadPool('注册完成');
@@ -2566,7 +2667,9 @@ export function createPoolEngine(options = {}) {
         if (ctl.signal.aborted) job.stopReason = '已手动停止';
         pushLog(ctl.signal.aborted ? 'STOP' : 'ERR', e.message);
       } finally {
+        clearInterval(stopWatchTimer);
         job.finishedAt = new Date().toISOString();
+        writeSharedRegJob(job);
       }
       return snapJob(job);
     })();
