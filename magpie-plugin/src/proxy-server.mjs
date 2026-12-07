@@ -56,9 +56,12 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
     setClientProfile(PROFILE_ARG);
   }
 
-  if (!engine.pool.length && !opts.allowEmptyPool) {
+  if (!engine.pool.length && opts.requireAccounts === true) {
     console.log('[错误] 没有任何可用账号（缺 session cookie），请先执行登录。');
     process.exit(1);
+  }
+  if (!engine.pool.length) {
+    console.log(`[提示] 当前账号池为空，已允许空池启动以便打开控制台：http://${HOST}:${PORT}/panel 注册或导入账号。`);
   }
   engine.startBackgroundLoops();
   const handleMcpHttp = createMcpHttpHandler({ roots: opts.fsRoots, proxy: PROXY_ARG || undefined });
@@ -178,7 +181,7 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
     }
 
     const ctl = new AbortController();
-    req.on('close', () => { if (!res.writableEnded) ctl.abort(); });
+    res.on('close', () => { if (!res.writableEnded) ctl.abort(); });
 
     const sink = {
       writeHead: (code, headers) => res.writeHead(code, headers),
@@ -203,6 +206,7 @@ export function startProxyServer(argv = process.argv.slice(2), opts = {}) {
   server.on('clientError', (_err, socket) => {
     try { if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch {}
   });
+  server.requestTimeout = 0;
 
   if (!opts.noExitOnError) {
     server.on('error', (e) => {
