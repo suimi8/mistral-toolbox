@@ -979,9 +979,12 @@ async function completeOauth() {
   }
 }
 
+let cfConfigured = false;
+
 async function refreshCfStatus() {
   try {
     const cf = await api('/admin/cf-clearance');
+    cfConfigured = Boolean(cf && cf.configured);
     const badge = el('cfBadge');
     const card = el('cfCard');
     const alertBox = el('cfAlert');
@@ -1188,14 +1191,20 @@ async function applyCfToAllAccounts() {
   const toast = el('cfToast');
   const proxy = (el('regProxy')?.value || '').trim();
   const ua = (el('cfUaInput')?.value || '').trim() || navigator.userAgent || '';
+  const hasCfOrProxy = cfConfigured || Boolean(proxy);
+  const payload = {
+    ...(hasCfOrProxy && ua ? { user_agent: ua } : {}),
+    ...(proxy ? { proxy } : {}),
+  };
   btn.disabled = true;
   toast.textContent = '正在将当前 cf_clearance / User-Agent / 代理同步写入全部现有账号...';
   toast.style.color = 'var(--muted)';
   try {
     const r = await api('/admin/cf-clearance/apply-accounts', {
       method: 'POST',
-      body: JSON.stringify({ user_agent: ua, ...(proxy ? { proxy } : {}) }),
+      body: JSON.stringify(payload),
     });
+    if (r && r.error) throw new Error(r.error.message || String(r.error));
     toast.textContent = '✅ 已同步写入 ' + r.updated + ' / ' + r.total + ' 个现有账号并热刷新账号池！';
     toast.style.color = 'var(--ok)';
     await refreshStatus();

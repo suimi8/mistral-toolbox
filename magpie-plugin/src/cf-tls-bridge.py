@@ -18,12 +18,13 @@ import sys
 import threading
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 from curl_cffi import requests
 
 _sessions_lock = threading.Lock()
 _sessions = OrderedDict()
 _profile_seq = 0
-_PROFILES = ["chrome", "chrome142", "chrome136", "chrome131"]
+_PROFILES = ["chrome", "chrome146", "chrome145", "chrome142", "chrome136", "chrome131"]
 
 
 def _get_session(cookie_str="", proxy=None, reset=False):
@@ -116,7 +117,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
         timeout_sec = float(payload.get("timeoutSec") or 180)
         proxies = {"http": proxy, "https": proxy} if proxy else None
 
-        sess = _get_session(str(req_headers.get("cookie") or ""), proxy, reset=bool(payload.get("resetSession")))
+        cookie_str = str(req_headers.get("cookie") or "")
+        sess = _get_session(cookie_str, proxy, reset=bool(payload.get("resetSession")))
+        if not getattr(sess, "_warmed", False):
+            sess._warmed = True
+            if url.startswith("https://chat.mistral.ai") and urlparse(url).path != "/work":
+                try:
+                    warm_resp = sess.get(
+                        "https://chat.mistral.ai/work",
+                        headers={"cookie": cookie_str} if cookie_str else {},
+                        proxies=proxies,
+                        timeout=(6, 8),
+                        allow_redirects=False,
+                    )
+                    warm_resp.close()
+                except Exception:
+                    pass
         up_resp = None
         try:
             data = body.encode("utf-8") if isinstance(body, str) else None

@@ -634,8 +634,11 @@ export async function request(cookie, opts) {
   const bridgePort = await ensureTlsBridge();
   if (bridgePort) {
     let br = tagCf(await requestViaTlsBridge(bridgePort, effectiveCookie, { ...wrapped, proxy }));
-    if (br.cfChallenge && !gotData && !signal?.aborted) {
-      br = tagCf(await requestViaTlsBridge(bridgePort, effectiveCookie, { ...wrapped, proxy, resetSession: true }));
+    if ((br.cfChallenge || (br.status <= 0 && !gotData)) && !signal?.aborted) {
+      await sleep(450);
+      if (!signal?.aborted) {
+        br = tagCf(await requestViaTlsBridge(bridgePort, effectiveCookie, { ...wrapped, proxy, resetSession: true }));
+      }
     }
     if (br.status === 499 || signal?.aborted) return br;
     if (br.status > 0) return br;

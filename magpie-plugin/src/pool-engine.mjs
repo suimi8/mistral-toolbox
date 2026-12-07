@@ -312,8 +312,8 @@ export function createPoolEngine(options = {}) {
     const cf = String(cf_clearance ?? cur.cf_clearance ?? '').trim();
     const ua = String(user_agent ?? cur.user_agent ?? '').trim();
     const px = proxy !== undefined ? (String(proxy || '').trim() || null) : undefined;
-    if (!cf && !ua && px === undefined) {
-      throw new Error('请先配置 cf_clearance、user_agent 或 proxy');
+    if (!cf && px === undefined) {
+      throw new Error('请先填入有效的 cf_clearance 或代理地址后再同步（仅 User-Agent 无法过盾）');
     }
     const all = loadAccountsFile(accountsFile);
     const filterSet = Array.isArray(emails) && emails.length ? new Set(emails) : null;
@@ -1198,9 +1198,10 @@ export function createPoolEngine(options = {}) {
     const maxAttempts = Math.min(Math.max(pool.length, 1), 20);
     let lastError = null;
     let preferProRetry = false;
+    let cfRetries = 0;
     const isNativeFollowUp = !!(conv?.lastNativeCalls?.length);
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts + cfRetries; attempt++) {
       const acc = attempt === 0 && conv?.acc && !conv.acc.authFailed && conv.acc.blockedUntil <= Date.now()
         ? conv.acc
         : pickAccount(attempt === 0 ? conv?.acc : null, tried, { preferPro: preferProRetry });
@@ -1277,6 +1278,14 @@ export function createPoolEngine(options = {}) {
           continue;
         }
         if (e.cfChallenged) {
+          if (cfRetries < 2 && (pool.length > 1 || cfRetries === 0)) {
+            cfRetries++;
+            console.log(`[CF 盾] ${acc.email} 遇到临时挑战，退避重试 (${cfRetries}/2)...`);
+            conversations.delete(key);
+            if (tried.size >= pool.length) tried.clear();
+            await new Promise((r) => setTimeout(r, 700 * cfRetries));
+            continue;
+          }
           lastCfChallengeAt = new Date().toISOString();
           lastCfChallengeMsg = e.message || '触发 Cloudflare 人机验证（CF 盾）';
           console.log(`[CF 盾] ${lastCfChallengeMsg}`);

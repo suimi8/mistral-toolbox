@@ -3598,5 +3598,75 @@ await test('动态额度自动刷新写回 accounts.json & 在线检查更新/�
   }
 });
 
+// 37) runTurn 遇瞬时 403 CF 挑战自动退避重试成功且清零 lastCfChallengeAt；apply-accounts 无凭据返回 400
+await test('runTurn 瞬时 CF 挑战自动重试成功 & apply-accounts 无 cf_clearance/proxy 返回 400', async () => {
+  const { clearCfClearance } = await import('../src/mistral-api.mjs');
+  clearCfClearance();
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mistral-cf-retry-'));
+  const accFile = join(tmpDir, 'accounts.json');
+  const cfFile = join(tmpDir, 'cf_clearance.json');
+  writeFileSync(accFile, JSON.stringify({
+    'cf-retry@test': {
+      email: 'cf-retry@test',
+      pro: true,
+      valid: true,
+      in_pool: true,
+      session: { cookies: { ory_session_1: 'tok-cf-retry' } },
+    },
+  }, null, 2), 'utf8');
+
+  let attempt = 0;
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.includes('message.newChat')) {
+      attempt += 1;
+      if (attempt === 1) {
+        return { status: 403, headers: { 'cf-mitigated': 'challenge' }, text: '<title>Just a moment...</title>' };
+      }
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'cf-retry-chat-1' } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      const txt = makeChatPatches({ text: 'CF 退避重试成功！' });
+      if (opts.onChunk) opts.onChunk(Buffer.from(txt, 'utf8'));
+      return { status: 200, headers: {}, text: txt };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  try {
+    const eng = createPoolEngine({ accountsFile: accFile, cfClearanceFile: cfFile });
+    const chatRes = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'zai-glm-5-3-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(chatRes.status, 200);
+    assert.equal(attempt, 2);
+    const chatJson = await chatRes.json();
+    assert.equal(chatJson.choices[0].message.content, 'CF 退避重试成功！');
+
+    const statusJson = await (await eng.handleFetch('http://x/admin/status')).json();
+    const accInfo = statusJson.accounts.find((a) => a.email === 'cf-retry@test');
+    assert.ok(accInfo);
+    assert.equal(Boolean(accInfo.authFailed), false);
+
+    const cfStatus = await (await eng.handleFetch('http://x/admin/cf-clearance')).json();
+    assert.equal(cfStatus.lastChallengeAt, null);
+
+    const applyEmptyRes = await eng.handleFetch('http://x/admin/cf-clearance/apply-accounts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(applyEmptyRes.status, 400);
+    const applyEmptyJson = await applyEmptyRes.json();
+    assert.ok(applyEmptyJson.error?.message);
+  } finally {
+    clearCfClearance();
+    setRequestTransport(null);
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
 console.log(`\n===== 离线单测完成：${pass} 通过 / ${process.exitCode ? 1 : 0} 失败 =====`);

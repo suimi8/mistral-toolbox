@@ -258,9 +258,9 @@ export function createCfManualSessionManager({ onCaptured = null, defaultProxy =
     }
 
     if (hasCookie) {
-      const ok = await injectCookiesAndNavigate(port, cookie, url, 12000);
+      const ok = await injectCookiesAndNavigate(port, cookie, url, 25000);
       if (!ok) {
-        throw new Error(`浏览器已尝试启动（${browserPath}），但 12 秒内未连上调试端口 ${port}，请检查杀软/权限或改用备用手动粘贴`);
+        throw new Error(`浏览器已尝试启动（${browserPath}），但 25 秒内未连上调试端口 ${port}，请检查杀软/权限或改用备用手动粘贴`);
       }
     }
 
