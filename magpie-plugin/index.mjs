@@ -32,6 +32,7 @@ import {
 import { createMagpieFsTools } from './src/local-fs-tools.mjs';
 import { createMagpieWebTools } from './src/web-tools.mjs';
 import { setChatProxy, setClientProfile } from './src/mistral-api.mjs';
+import { applyPluginUpdate, checkForPluginUpdate } from './src/updater.mjs';
 import { cookieOf, createPoolEngine, DEFAULT_MODEL_IDS, DEFAULT_MODELS_META, normalizeCookieInput } from './src/pool-engine.mjs';
 import { batchRegister } from './src/registrar.mjs';
 import { clearUsageCache, probeDirectUsage, probePoolUsage } from './src/usage.mjs';
@@ -1135,6 +1136,27 @@ export const MistralPoolPlugin = async (_input, options) => {
           });
           if (!args.dryRun && summary.enrolled > 0) await notifyReloadAfterEnroll(dirname(accFile));
           return JSON.stringify(summary, null, 2);
+        },
+      },
+      mistral_check_update: {
+        description: '检查 Mistral Pool 插件是否有 GitHub 在线新版本可用',
+        args: { type: 'object', properties: {} },
+        async execute() {
+          const info = await checkForPluginUpdate();
+          return JSON.stringify(info, null, 2);
+        },
+      },
+      mistral_apply_update: {
+        description: '从 GitHub 一键在线更新 Mistral Pool 插件代码（保留 accounts.json 等全部本地数据）',
+        args: {
+          type: 'object',
+          properties: {
+            downloadUrl: { type: 'string', description: '可选：指定更新包 zip 下载地址，留空自动拉取最新 Release/main' },
+          },
+        },
+        async execute(args = {}) {
+          const res = await applyPluginUpdate({ downloadUrl: args.downloadUrl || null });
+          return JSON.stringify(res, null, 2);
         },
       },
       mistral_open_panel: {

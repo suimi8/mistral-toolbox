@@ -3468,5 +3468,115 @@ await test('SSE 宽限保活与故障转移保护：长耗时 plan 输出保活�
   }
 });
 
+// 36) 动态余额自动更新（每轮对话后自动写回 accounts.json）& 插件在线检查/一键更新
+await test('动态额度自动刷新写回 accounts.json & 在线检查更新/应用更新包（保留用户数据）', async () => {
+  const { compareSemver } = await import('../src/updater.mjs');
+  const { spawnSync } = await import('node:child_process');
+  assert.equal(compareSemver('1.7.0', '1.6.3'), 1);
+  assert.equal(compareSemver('1.6.3', '1.6.3'), 0);
+  assert.equal(compareSemver('1.6.2', '1.7.0'), -1);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mistral-dyn-upd-'));
+  const accFile = join(tmpDir, 'accounts.json');
+  const pluginDir = join(tmpDir, 'plugin');
+  const mockSrc = join(tmpDir, 'mock-release', 'magpie-provider-mistral-pool');
+  mkdirSync(join(pluginDir, 'src'), { recursive: true });
+  mkdirSync(join(mockSrc, 'src'), { recursive: true });
+  writeFileSync(join(pluginDir, 'package.json'), JSON.stringify({ name: 'magpie-provider-mistral-pool', version: '1.6.3' }), 'utf8');
+  writeFileSync(join(pluginDir, 'index.mjs'), '// old', 'utf8');
+  writeFileSync(join(pluginDir, 'accounts.json'), '{"keep":"me"}', 'utf8');
+
+  writeFileSync(join(mockSrc, 'package.json'), JSON.stringify({ name: 'magpie-provider-mistral-pool', version: '1.7.0' }), 'utf8');
+  writeFileSync(join(mockSrc, 'index.mjs'), '// new-v1.7.0', 'utf8');
+  writeFileSync(join(mockSrc, 'src', 'hello.mjs'), 'export const v = 170;\n', 'utf8');
+
+  const zipPath = join(tmpDir, 'rel.zip');
+  const tarCmd = process.platform === 'win32' ? 'C:\\Windows\\System32\\tar.exe' : 'tar';
+  const packRes = spawnSync(tarCmd, ['-a', '-cf', zipPath, '-C', join(tmpDir, 'mock-release'), 'magpie-provider-mistral-pool']);
+  assert.equal(packRes.status, 0);
+  const zipBytes = readFileSync(zipPath);
+
+  writeFileSync(accFile, JSON.stringify({
+    'dyn@test': {
+      email: 'dyn@test',
+      pro: true,
+      valid: true,
+      in_pool: true,
+      budget: { initial_budget: 255, used_budget: 0, remaining_budget: 255, usage_percentage: 0, currency: 'EUR' },
+      session: { cookies: { ory_session_1: 'tok' } },
+    },
+  }, null, 2), 'utf8');
+
+  let budgetQueried = 0;
+  setRequestTransport(async (_cookie, opts) => {
+    if (opts.path.includes('message.newChat')) {
+      return { status: 200, headers: {}, text: JSON.stringify([{ result: { data: { json: { chatId: 'dyn-chat-1' } } } }]) };
+    }
+    if (opts.path === '/api/chat') {
+      return { status: 200, headers: {}, text: makeChatPatches({ text: '扣费测试回复' }) };
+    }
+    if (opts.path.includes('billing.budget')) {
+      budgetQueried += 1;
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify([{ result: { data: { json: { initial_budget: 255, used_budget: 1.25, remaining_budget: 253.75, usage_percentage: 0.49, currency: 'EUR' } } } }]),
+      };
+    }
+    return { status: 404, headers: {}, text: '' };
+  });
+
+  const mockFetch = async (url) => {
+    if (String(url).includes('/releases/latest')) {
+      return new Response(JSON.stringify({
+        tag_name: 'v1.7.0',
+        html_url: 'https://github.com/suimi8/mistral-toolbox/releases/tag/v1.7.0',
+        body: 'v1.7.0 notes',
+        assets: [{ name: 'magpie-provider-mistral-pool-1.7.0.zip', browser_download_url: 'https://mock.local/rel.zip' }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).includes('rel.zip')) {
+      return new Response(zipBytes, { status: 200, headers: { 'content-type': 'application/zip' } });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const eng = createPoolEngine({
+      accountsFile: accFile,
+      pluginDir,
+      updateFetch: mockFetch,
+      autoBalanceThrottleMs: 10,
+    });
+    const chatRes = await eng.handleFetch('http://x/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'zai-glm-5-3-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(chatRes.status, 200);
+    // 等待异步后台余额刷新写回 accounts.json
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(budgetQueried >= 1, '对话成功后应自动后台查询 billing.budget');
+    const updatedAccs = JSON.parse(readFileSync(accFile, 'utf8'));
+    assert.equal(updatedAccs['dyn@test'].budget.used_budget, 1.25);
+    assert.equal(updatedAccs['dyn@test'].budget.remaining_budget, 253.75);
+
+    // 验证在线检查更新与应用更新
+    const chk = await (await eng.handleFetch('http://x/admin/update/check')).json();
+    assert.equal(chk.hasUpdate, true);
+    assert.equal(chk.currentVersion, '1.6.3');
+    assert.equal(chk.latestVersion, '1.7.0');
+
+    const app = await (await eng.handleFetch('http://x/admin/update/apply', { method: 'POST', body: '{}' })).json();
+    assert.equal(app.ok, true);
+    assert.equal(app.updatedVersion, '1.7.0');
+    assert.equal(readFileSync(join(pluginDir, 'index.mjs'), 'utf8'), '// new-v1.7.0');
+    assert.equal(readFileSync(join(pluginDir, 'accounts.json'), 'utf8'), '{"keep":"me"}');
+  } finally {
+    setRequestTransport(null);
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
 setUpstreamOrigin('https://chat.mistral.ai', 'https://auth.mistral.ai');
 console.log(`\n===== 离线单测完成：${pass} 通过 / ${process.exitCode ? 1 : 0} 失败 =====`);

@@ -139,6 +139,7 @@ export function renderPanelHtml() {
     <div class="title">
       <span class="logo">M</span>
       <span>Mistral Pool 控制台</span>
+      <span id="verBadge" class="badge badge-pro" style="font-size:11px">v...</span>
       <span id="healthBadge" class="badge badge-warn">加载中...</span>
     </div>
     <div class="row" style="margin-bottom:0">
@@ -151,6 +152,8 @@ export function renderPanelHtml() {
         <button id="wsAlways" type="button" onclick="setWebSearchMode('always')">总是</button>
         <button id="wsOff" type="button" onclick="setWebSearchMode('off')">关闭</button>
       </div>
+      <button type="button" id="btnCheckUpdate" onclick="checkPluginUpdate(true)">检查更新</button>
+      <button type="button" id="btnApplyUpdate" class="btn-ok" style="display:none" onclick="applyPluginUpdate()">一键在线更新</button>
       <button type="button" onclick="reloadPool()">热刷新账号池</button>
     </div>
   </div>
@@ -587,6 +590,7 @@ function esc(s) {
 async function refreshStatus() {
   try {
     const [pool, acc] = await Promise.all([api('/admin/pool'), api('/admin/accounts')]);
+    if (pool.version) el('verBadge').textContent = 'v' + pool.version;
     el('healthBadge').textContent = '反代在线 · ' + pool.total + ' 账号';
     el('healthBadge').className = 'badge badge-ok';
     el('stTotal').textContent = pool.available + ' / ' + pool.total;
@@ -1193,8 +1197,61 @@ async function clearCfClearance() {
   }
 }
 
+let latestUpdateInfo = null;
+
+async function checkPluginUpdate(showAlert = false) {
+  const btn = el('btnCheckUpdate');
+  const applyBtn = el('btnApplyUpdate');
+  btn.disabled = true;
+  if (showAlert) btn.textContent = '检查中...';
+  try {
+    const info = await api('/admin/update/check');
+    latestUpdateInfo = info;
+    if (info.currentVersion) el('verBadge').textContent = 'v' + info.currentVersion;
+    if (info.hasUpdate && info.latestVersion) {
+      applyBtn.style.display = '';
+      applyBtn.textContent = '升级到 v' + info.latestVersion;
+      btn.textContent = '发现新版 v' + info.latestVersion;
+      if (showAlert) alert('发现新版本 v' + info.latestVersion + '（当前 v' + info.currentVersion + '），点击「升级到 v' + info.latestVersion + '」即可一键在线更新！');
+    } else {
+      applyBtn.style.display = 'none';
+      btn.textContent = '已是最新';
+      if (showAlert) alert('当前已是最新版本 v' + info.currentVersion);
+    }
+  } catch (e) {
+    btn.textContent = '检查更新';
+    if (showAlert) alert('检查更新失败: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function applyPluginUpdate() {
+  const ver = latestUpdateInfo?.latestVersion || '最新版';
+  if (!confirm('确认从 GitHub 在线下载并更新插件到 ' + ver + '？（账号库 accounts.json、卡池、Token 与过盾凭据会完整保留）')) return;
+  const applyBtn = el('btnApplyUpdate');
+  applyBtn.disabled = true;
+  applyBtn.textContent = '正在下载更新...';
+  try {
+    const r = await api('/admin/update/apply', {
+      method: 'POST',
+      body: JSON.stringify({ downloadUrl: latestUpdateInfo?.downloadUrl || null }),
+    });
+    applyBtn.textContent = '已更新到 v' + r.updatedVersion;
+    if (confirm('已成功更新到 v' + r.updatedVersion + '（更新文件: ' + (r.updatedFiles || []).join(', ') + '）。是否立即重启反代服务并刷新页面？')) {
+      try { await api('/admin/update/restart', { method: 'POST', body: '{}' }); } catch {}
+      setTimeout(() => location.reload(), 2000);
+    }
+  } catch (e) {
+    applyBtn.disabled = false;
+    applyBtn.textContent = '重试在线更新';
+    alert('在线更新失败: ' + e.message);
+  }
+}
+
 async function init() {
   await Promise.all([refreshStatus(), refreshCfStatus(), loadTokens(), loadCards()]);
+  checkPluginUpdate(false);
   try {
     const jList = await api('/admin/register');
     const latest = (jList.jobs || [])[0];

@@ -39,6 +39,7 @@ import {
 } from './balance.mjs';
 import { renderPanelHtml } from './panel-html.mjs';
 import { createCfManualSessionManager } from './cf-manual.mjs';
+import { applyPluginUpdate, checkForPluginUpdate, getLocalPluginVersion, scheduleSelfRestart } from './updater.mjs';
 import {
   buildSearchQuery,
   extractPublicUrls,
@@ -1137,6 +1138,40 @@ export function createPoolEngine(options = {}) {
     return executeTurnPlanFresh({ plan, messages, acc, m, chatOpts });
   }
 
+  const balanceRefreshLastAt = new Map();
+  const balanceRefreshInFlight = new Set();
+  const AUTO_BALANCE_THROTTLE_MS = options.autoBalanceThrottleMs ?? 20_000;
+
+  function scheduleAccountBalanceRefresh(email, acc) {
+    if (!email || !accountsFile || !existsSync(accountsFile)) return;
+    if (options.autoBalanceRefresh === false) return;
+    const now = Date.now();
+    const last = balanceRefreshLastAt.get(email) || 0;
+    if (now - last < AUTO_BALANCE_THROTTLE_MS || balanceRefreshInFlight.has(email)) return;
+    balanceRefreshLastAt.set(email, now);
+    balanceRefreshInFlight.add(email);
+    Promise.resolve().then(async () => {
+      try {
+        const res = await queryAllAccountBalances({
+          accountsFile,
+          emails: [email],
+          live: true,
+          concurrency: 1,
+          timeoutMs: 10_000,
+          proxy: acc?.proxy || defaultProxy,
+          writeBack: true,
+        });
+        const item = res?.items?.[0];
+        if (item?.confirmedZero) {
+          reloadPool('余额耗尽自动移除');
+        }
+      } catch {}
+      finally {
+        balanceRefreshInFlight.delete(email);
+      }
+    });
+  }
+
   async function runTurn({ messages, convId, plan = null, onDelta, onReasoningDelta, chatOpts = {}, hasSentOutput = () => false }) {
     if (!messages.some((m0) => m0?.role === 'user')) {
       const err = new Error('messages 里没有 user 消息');
@@ -1210,6 +1245,7 @@ export function createPoolEngine(options = {}) {
 
         conversations.set(key, r.conv);
         usageSeenChars.set(key, promptChars);
+        scheduleAccountBalanceRefresh(acc.email, acc);
         return {
           text: r.text,
           reasoningText: r.reasoningText || '',
@@ -1627,7 +1663,7 @@ export function createPoolEngine(options = {}) {
       };
     }
     if (method === 'GET' && (path === '/admin/pool' || path === '/admin/status')) {
-      return jsonRes(200, poolStatus());
+      return jsonRes(200, { version: getLocalPluginVersion(), ...poolStatus() });
     }
     if (method === 'GET' && path === '/admin/accounts') {
       return jsonRes(200, accountsSummary());
@@ -1792,6 +1828,44 @@ export function createPoolEngine(options = {}) {
     }
     if (method === 'POST' && path === '/admin/cf-clearance/manual/stop') {
       return jsonRes(200, { ok: true, ...cfManualMgr.stop() });
+    }
+    if (method === 'GET' && path === '/admin/update/check') {
+      try {
+        const info = await checkForPluginUpdate({
+          pluginDir: options.pluginDir || undefined,
+          repo: options.updateRepo || undefined,
+          fetchFn: options.updateFetch || undefined,
+        });
+        return jsonRes(200, info);
+      } catch (e) {
+        return jsonRes(500, { ok: false, error: { message: e.message || String(e), type: 'update_check_error' } });
+      }
+    }
+    if (method === 'POST' && path === '/admin/update/apply') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      try {
+        const res = await applyPluginUpdate({
+          pluginDir: options.pluginDir || undefined,
+          repo: options.updateRepo || undefined,
+          downloadUrl: body?.downloadUrl || undefined,
+          fetchFn: options.updateFetch || undefined,
+        });
+        return jsonRes(200, res);
+      } catch (e) {
+        return jsonRes(500, { ok: false, error: { message: e.message || String(e), type: 'update_apply_error' } });
+      }
+    }
+    if (method === 'POST' && path === '/admin/update/restart') {
+      const canRestart = Boolean(process.argv[1] && /proxy-server\.mjs$/i.test(process.argv[1]));
+      if (canRestart) {
+        scheduleSelfRestart(500);
+      }
+      return jsonRes(200, {
+        ok: true,
+        restarting: canRestart,
+        message: canRestart ? '正在重启反代进程，请 2 秒后刷新页面' : '当前运行在 Magpie 插件进程内，请重启 Magpie 桌面端生效',
+      });
     }
     if (method === 'GET' && path === '/admin/web/search') {
       const q = String(searchParams?.get('q') ?? searchParams?.get('query') ?? '').trim();
