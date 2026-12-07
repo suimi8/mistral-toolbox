@@ -3661,6 +3661,33 @@ await test('runTurn 瞬时 CF 挑战自动重试成功 & apply-accounts 无 cf_c
     assert.equal(applyEmptyRes.status, 400);
     const applyEmptyJson = await applyEmptyRes.json();
     assert.ok(applyEmptyJson.error?.message);
+
+    // 验证 Codex exec_command 传 sandbox_permissions:'require_escalated' 缺 justification 时自动补齐
+    const { resolveToolOutput } = await import('../src/tools-bridge.mjs');
+    const codexExecSchema = {
+      type: 'function',
+      function: {
+        name: 'exec_command',
+        parameters: {
+          type: 'object',
+          properties: {
+            cmd: { type: 'string' },
+            sandbox_permissions: { type: 'string' },
+            justification: { type: 'string' },
+          },
+          required: ['cmd'],
+        },
+      },
+    };
+    const resolvedExec = resolveToolOutput(
+      { text: '```tool_calls\n[{"name":"exec_command","arguments":{"cmd":"whoami","sandbox_permissions":"require_escalated"}}]\n```', nativeCalls: [] },
+      { tools: [codexExecSchema] },
+    );
+    assert.equal(resolvedExec.calls.length, 1);
+    assert.equal(resolvedExec.calls[0].function.name, 'exec_command');
+    const execArgs = JSON.parse(resolvedExec.calls[0].function.arguments);
+    assert.equal(execArgs.sandbox_permissions, 'require_escalated');
+    assert.ok(String(execArgs.justification || '').trim().length > 0);
   } finally {
     clearCfClearance();
     setRequestTransport(null);

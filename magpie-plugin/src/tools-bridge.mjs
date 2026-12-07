@@ -1188,6 +1188,9 @@ export function adaptNativeArgs(nativeName, args, clientName, clientCwd) {
         a.command = rewritten;
       }
     }
+    if (a.sandbox_permissions && a.sandbox_permissions !== 'use_default' && !String(a.justification || '').trim()) {
+      a.justification = String(a.reason || a.description || `Run command with escalated permissions: ${String(cmd || '').slice(0, 80)}`).trim();
+    }
   }
 
   const isRead = /read|cat|view/.test(nn) || /read|cat|view/.test(cn);
@@ -1284,6 +1287,10 @@ export function normalizeCallArgs(toolDef, args, clientCwd) {
   const propKeys = Object.keys(props);
 
   // 1) Shell 命令键对齐 & 沙盒路径改写
+  if (a.sandbox_permissions && a.sandbox_permissions !== 'use_default' && !String(a.justification || '').trim()) {
+    const cmdHint = String(a.cmd ?? a.command ?? a.script ?? '').slice(0, 80);
+    a.justification = String(a.reason || a.description || `Run command with escalated permissions: ${cmdHint}`).trim();
+  }
   if (props.cmd && !props.command && a.cmd == null) {
     const val = a.command ?? a.script ?? a.code;
     if (val != null) {
