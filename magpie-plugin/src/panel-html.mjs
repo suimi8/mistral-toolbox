@@ -153,7 +153,7 @@ export function renderPanelHtml() {
         <button id="wsOff" type="button" onclick="setWebSearchMode('off')">关闭</button>
       </div>
       <button type="button" id="btnCheckUpdate" onclick="checkPluginUpdate(true)">检查更新</button>
-      <button type="button" id="btnApplyUpdate" class="btn-ok" style="display:none" onclick="applyPluginUpdate()">一键在线更新</button>
+      <button type="button" id="btnApplyUpdate" class="btn-ok" onclick="applyPluginUpdate()">一键在线更新</button>
       <button type="button" onclick="reloadPool()">热刷新账号池</button>
     </div>
   </div>
@@ -1209,13 +1209,12 @@ async function checkPluginUpdate(showAlert = false) {
     latestUpdateInfo = info;
     if (info.currentVersion) el('verBadge').textContent = 'v' + info.currentVersion;
     if (info.hasUpdate && info.latestVersion) {
-      applyBtn.style.display = '';
       applyBtn.textContent = '升级到 v' + info.latestVersion;
       btn.textContent = '发现新版 v' + info.latestVersion;
       if (showAlert) alert('发现新版本 v' + info.latestVersion + '（当前 v' + info.currentVersion + '），点击「升级到 v' + info.latestVersion + '」即可一键在线更新！');
     } else {
-      applyBtn.style.display = 'none';
-      btn.textContent = '已是最新';
+      applyBtn.textContent = '一键在线更新';
+      btn.textContent = '已是最新 (v' + info.currentVersion + ')';
       if (showAlert) alert('当前已是最新版本 v' + info.currentVersion);
     }
   } catch (e) {
