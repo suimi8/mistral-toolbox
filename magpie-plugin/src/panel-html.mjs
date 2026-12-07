@@ -958,6 +958,10 @@ async function completeOauth() {
     el('btnFinishOauth').disabled = true;
     el('oauthBanner').style.background = 'var(--ok-soft)';
     el('oauthBanner').style.borderColor = '#bbf7d0';
+    if (location.port && location.port !== '8799') {
+      el('btnFinishOauth').textContent = '已接入，正在切换常驻控制台 8799...';
+      setTimeout(() => { location.href = 'http://127.0.0.1:8799/panel'; }, 1400);
+    }
   } catch (e) {
     alert('完成绑定失败: ' + e.message);
   }

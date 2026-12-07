@@ -763,6 +763,10 @@ export const MistralPoolPlugin = async (_input, options) => {
                           }
                           const poolBase = lastPoolAuth?.baseURL || base;
                           const poolDir = lastPoolAuth?.projectDir || dirname(accFile);
+                          if (ephemeralServer && opts.inProcess !== true) {
+                            await ensureUp(base, dir, opts.autoStart !== false, spawnOpts, poolKey).catch(() => {});
+                            await new Promise((r) => setTimeout(r, 1200));
+                          }
                           return {
                             type: 'success',
                             key: poolKey || 'mistral-pool',
