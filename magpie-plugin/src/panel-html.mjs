@@ -1363,6 +1363,9 @@ async function checkPluginUpdate(showAlert = false) {
 async function init() {
   await Promise.all([refreshStatus(), refreshCfStatus(), loadTokens(), loadCards()]);
   checkPluginUpdate(false);
+  setInterval(() => {
+    if (!document.hidden) refreshStatus();
+  }, 15000);
   try {
     const jList = await api('/admin/register');
     const latest = (jList.jobs || [])[0];

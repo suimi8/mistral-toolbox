@@ -1214,6 +1214,19 @@ export function createPoolEngine(options = {}) {
           writeBack: true,
         });
         const item = res?.items?.[0];
+        if (item?.ok && item.budget) {
+          const checkedAt = item.quotaCheckedAt || new Date().toISOString();
+          if (allAccounts?.[email]) {
+            allAccounts[email].budget = item.budget;
+            allAccounts[email].quota_checked_at = checkedAt;
+            delete allAccounts[email].quota_error;
+          }
+          const liveAcc = pool.find((a) => a.email === email);
+          if (liveAcc) {
+            liveAcc.budget = item.budget;
+            liveAcc.quotaCheckedAt = checkedAt;
+          }
+        }
         if (item?.confirmedZero) {
           reloadPool('余额耗尽自动移除');
         }

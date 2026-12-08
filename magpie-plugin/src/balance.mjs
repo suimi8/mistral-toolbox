@@ -300,7 +300,12 @@ export async function queryAllAccountBalances({
     let budgetObj = null;
     let errObj = null;
     try {
-      const raw = await fetchBudget(cookie, { timeoutMs, proxy });
+      const raw = await fetchBudget(cookie, {
+        timeoutMs,
+        proxy: rec.proxy || proxy,
+        cfClearance: rec.cf_clearance || undefined,
+        userAgent: rec.user_agent || undefined,
+      });
       if (raw && typeof raw === 'object' && 'ok' in raw && 'budget' in raw) {
         if (raw.ok && raw.budget && typeof raw.budget === 'object') budgetObj = raw.budget;
         else errObj = { status: raw.status || 0, message: raw.error || 'fetch_failed' };
