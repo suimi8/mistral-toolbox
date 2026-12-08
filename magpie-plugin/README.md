@@ -21,6 +21,9 @@
 - **双运行模式 & 进程内兜底**：
   - **反代池模式**：默认连接 `http://127.0.0.1:8799/v1`（使用 `proxy_key.txt` 鉴权）；端口未启动时 `autoStart: true` 自动拉起插件内置 `src/proxy-server.mjs`，即使拉起受阻也会自动在插件进程内启动完整账号池兜底（无需独立端口）。
   - **直连 Cookie 模式**：粘贴单/多条 `ory_session_*=...` 或从 `accounts.json` 导入，完全通过插件内虚拟基址运行。
+- **Chrome TLS 指纹通道 & Cloudflare 手动过盾（`v1.6.2`–`v1.7.5`）**：内置 Python `curl_cffi` 6 档 Chrome TLS 轮换通道（`src/cf-tls-bridge.py`）与每账号独立 `cf_clearance` / `User-Agent` / `proxy` 绑定；支持 `/panel` 一键顺序打开本地浏览器手动过盾、自动提取 Cookie 同步全池，以及瞬时 CF 挑战自动退避重试。
+- **一键在线热更新 & 进度悬浮窗（`v1.7.0`–`v1.7.6`）**：控制台与 MCP 工具支持检查 GitHub Releases 最新版本并弹窗展示 Release Notes 与实时下载/解压进度条，更新时自动保留所有本地账号、卡池、Token 与 CF 凭据；已是最新版本时自动隐藏升级按钮。
+- **动态余额同步 & 异步查额（`v1.7.8`–`v1.7.10`）**：每次请求后后台节流查询并同步更新内存池与 `accounts.json`；`/panel` 每 15 秒自动刷新面板，大批量「查询实时余额」走后台异步任务 + 实时进度轮询避免 HTTP 超时 `Failed to fetch`。
 - **完整协议与 Agent 工具链兼容**：
   - 支持流式 SSE（Pre-output Commit：流前 429/401/403 真实透传状态码、TTFT 准确统计、`include_usage` 估算）、`temperature`、`reasoning_effort`、`stop`（含流式边界 holdback）、`max_tokens`、`response_format`；
   - **多模态图片**：支持 OpenAI `image_url`（HTTPS / Base64 Data URI）与 Anthropic `image` 块，自动完成 Le Chat `file.uploadFile -> Blob PUT -> file.confirmUpload` 并按账号 + 内容哈希缓存 45 分钟，切号自动重传；
@@ -45,7 +48,7 @@
 ### 1. 安装插件到 Magpie
 
 **方式 A（推荐）：从 GitHub Releases 下载成品包直接安装**
-1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-1.6.1.zip`（或 `.tgz`）。
+1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-v1.7.10.zip`（扁平化根目录，Windows 直接解压即可）。
 2. 解压后执行：
    ```sh
    magpie plugin add ./magpie-provider-mistral-pool
@@ -199,7 +202,10 @@ node magpie-plugin/src/local-fs-mcp.mjs --root D:\Downloads\Dia
 | `/admin/tokens` · `/admin/tokens/test` | `GET` / `POST` | 读写 `feimao_tokens.txt` 并探测 Token 与游客接口 |
 | `/admin/cards` | `GET` / `POST` | 读写 `cards.txt` 并统计可用未绑定卡数量 |
 | `/admin/register` · `/admin/register/:id` | `GET` / `POST` | 启动异步/同步注册或已有 Free 升级任务，轮询实时进度与日志 |
-| `/admin/register/:id/stop` | `POST` | 中止正在运行的批量注册任务 |
+| `/admin/register/:id/stop` · `/admin/register/stop` | `POST` | 中止正在运行的批量注册任务（含跨进程状态清理） |
+| `/admin/balances/query` · `/admin/balances/query/status` | `GET` / `POST` | 同步或后台异步（`async: true`）联网查额及实时进度查询 |
+| `/admin/cf-clearance*` | `GET` / `POST` / `DELETE` | Cloudflare 手动过盾队列、凭据保存/清除与同步至全量账号 |
+| `/admin/update/check` · `/admin/update/apply` · `/admin/update/status` · `/admin/update/restart` | `GET` / `POST` | 在线检查更新、异步应用更新包与进度轮询、重启服务 |
 | `/admin/profile` · `/admin/reload` · `/admin/usage` | `GET` / `POST` | 切换 UA 形态、热重载账号库、查看估算 Token 用量 |
 | `/admin/web/search` | `GET` / `POST` | 通过 DuckDuckGo 搜索公开网页（参数 `q`/`query`、`count`、`region`） |
 | `/admin/web/fetch` | `POST` | 抓取公开网页纯文本正文（参数 `url`、`maxChars`，带 SSRF 防护） |
@@ -229,6 +235,9 @@ magpie-plugin/
 │   ├── balance.mjs           # 全量账号余额计算、并发实时 billing.budget 查询与安全清空零余额账号
 │   ├── mailbox.mjs           # 肥猫猫临时邮箱客户端（Token 轮询/健康检测 + 游客自动降级 + 耗尽判断）
 │   ├── registrar.mjs         # 纯协议并发注册（Kratos + 邮件验证 + 英国地址 + Stripe 3DS2 + 优惠码）
+│   ├── cf-tls-bridge.py      # 持久化 curl_cffi Chrome 6 档 TLS 指纹通道（防 JA3/JA4 CF 拦截）
+│   ├── cf-manual.mjs         # 一键顺序手动过 Cloudflare 盾浏览器队列管理
+│   ├── updater.mjs           # GitHub Releases 在线检查更新、进度跟踪与保留用户数据热更新
 │   └── usage.mjs             # 直连及 Pro/Free 分档池月度额度窗口探测
 ├── tools/
 │   ├── balances.mjs          # 全量余额查询与零余额安全清空 CLI（bin: mistral-balances）
@@ -267,7 +276,9 @@ node gateway_e2e.mjs
 ## 常见问题
 
 - **为什么提示 `403 cf_challenged`？**
-  出口 IP 被上游 Cloudflare 触发挑战，可换代理节点（配置 `--proxy` 或环境变量）或等待数分钟后重试；反代会在多账号间优先容灾。
+  出口 IP 被上游 Cloudflare 触发挑战。推荐安装 Python `curl_cffi` 以启用内置 Chrome TLS 指纹通道，或在 `/panel` 点击「一键手动过盾」获取 `cf_clearance` 并同步至账号；也可配置 `--proxy` 更换出口 IP。
+- **为什么对话后账号余额显示没变化？**
+  Mistral 上游 `billing.budget` 仅返回整数百分比 `usage_percentage`（Pro 账户 `255 EUR` 的 `1%` 为 `2.55 EUR`，Free `8.5 EUR` 的 `1%` 为 `0.085 EUR`），单号累计消耗满 `1%` 才会跳变；`v1.7.8+` 已支持每次请求后后台同步更新内存与面板（每 15 秒自动刷新）。
 - **为什么兑换 Pro 失败但账号依然出现在池里？**
   `auto` 模式下，邮箱激活成功后即使绑卡或优惠码因卡无效 / 非欧洲 IP 节点失败，仍会把已激活账号以 **Free** 身份写入 `accounts.json`（`in_pool: true`）参与反代，后续补卡与欧洲代理后可用 `--upgrade-existing` 一键升 Pro。
 - **Magpie 显示「暂时无法获取额度」或旧数量怎么办？**

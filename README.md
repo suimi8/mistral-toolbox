@@ -2,7 +2,7 @@
 
 面向 Mistral Le Chat（chat.mistral.ai）的本地自动化工具集：**批量注册、卡池管理、账号库、用量看板与 OpenAI 兼容反代**，全部功能集中在一个本地 Web GUI 里。
 
-当前版本 **v1.6.1** · 见 [更新日志](CHANGELOG.md) · **新增完整 Magpie Provider 插件：[magpie-plugin/](magpie-plugin/README.md)**（可直接下载 [GitHub Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 中的插件成品包）
+当前版本 **v1.7.10** · 见 [更新日志](CHANGELOG.md) · **新增完整 Magpie Provider 插件：[magpie-plugin/](magpie-plugin/README.md)**（可直接下载 [GitHub Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 中的插件成品包，支持控制台一键在线热更新）
 
 > ⚠️ 仅供学习研究：本项目涉及批量注册、绑卡探测与优惠码兑换，可能违反 Mistral / Stripe 的服务条款；请自行评估风险，后果自负。仓库不含任何真实账号、卡号或会话数据。
 
@@ -17,6 +17,10 @@ magpie plugin add ./mistral-toolbox/magpie-plugin
 
 - **Pro + Free 全量入池与混合轮询**：所有 Pro 与 Free 账号统一写回 `accounts.json` 并默认以混合轮询（`round-robin`）参与反代，支持在 Magpie 界面开关切换「混合轮询 / Pro 优先」；新注册账号自动并入顶部「Le Chat 池」行，不产生冗余单账号卡片。
 - **内置浏览器注册控制台（OAuth `/panel`）**：在线填写与检测 **肥猫猫邮箱 Token**（`feimao_tokens.txt`）、编辑 **银行卡池**（`cards.txt`）、勾选 **「以邮箱创建不出来停止」**、查看实时进度条与日志，支持手动停止及将已有 Free 批量升 Pro。
+- **Chrome TLS 指纹通道 & Cloudflare 过盾（`v1.6.2`–`v1.7.5`）**：内置 `curl_cffi` 6 档 Chrome TLS 轮换通道（`src/cf-tls-bridge.py`）与每账号独立 `cf_clearance` / `User-Agent` / `proxy` 绑定，配套 `/panel` 一键顺序手动过盾队列与瞬时 CF 挑战退避重试。
+- **一键在线热更新 & 进度悬浮窗（`v1.7.0`–`v1.7.6`）**：支持在 `/panel` 或 MCP 工具检查 GitHub Releases 最新版本，悬浮窗展示更新内容与实时进度条在线升级（完整保留 `accounts.json`、`cards.txt`、`feimao_tokens.txt` 等本地数据），已是最新版时自动隐藏升级按钮。
+- **动态余额同步 & 异步查额（`v1.7.8`–`v1.7.10`）**：每次请求后后台节流查询并同步更新内存池与 `accounts.json`；`/panel` 每 15 秒自动刷新状态，「查询实时余额」采用后台异步任务 + 实时进度轮询避免超时（注：上游 `billing.budget` 仅返回整数 `usage_percentage`，单号累计消耗满 `1%` 才跳变）。
+- **工具桥兼容加固（`v1.7.7`–`v1.7.9`）**：自动补全 `sandbox_permissions` 缺失的 `justification` 修复 Codex 报错，并拦截英文云端沙盒/桥接工具卡死拒答自动催促重试。
 - **模型本体 DuckDuckGo 自主联网（`v1.6.1`）**：反代服务默认以 `auto` 模式为所有模型提供两层无缝 DuckDuckGo 联网能力（第一层：普通对话无需插件/MCP 即可按意图自动 DuckDuckGo 检索 + 抓取用户贴出的公网 URL 注入上下文；第二层：拦截上游 `unified_search`「`No searchable corpora are available this turn`」失败，流前静默中断并用 DuckDuckGo 检索重写回答，确保模型不再回复“搜索源未连接”），支持 Magpie 卡片开关、控制台三档切换（`自动 / 总是 / 关闭`）与 `/admin/web-search-mode` 热配置。
 - **DuckDuckGo 完整联网能力（`v1.6.0`）**：内置零依赖 `web_search`（DuckDuckGo HTML → Lite → Instant Answer 三级降级 + 边缘 IP 粘性容灾，兼容 Clash Verge TUN Fake-IP）与 `web_fetch`（SSRF 防护网页抓取），通过 Magpie MCP（10 工具）、反代 `/mcp`、`/admin/web/*`、OpenAI `web_search_options` 服务端自动检索、`tools-bridge` 联网拒答恢复及 `mistral-web-search` CLI 全方位提供。
 - **低额度单独列示 & 安全删号（`v1.5.1`）**：Web 控制台 `/panel` 新增独立「**低额度账号**」面板（自定义阈值 `0/2/5/10/50`、已用百分比、勾选批量删、单号直接删与一键清空全部低额度），配套 `GET /admin/balances/low`、`POST /admin/balances/prune-low`、`POST /admin/accounts/delete`，MCP 工具 `mistral_list_low_balance` / `mistral_prune_low_balance` / `mistral_delete_accounts`，以及 CLI `--low-only` / `--prune-low` / `--delete-emails`。
