@@ -248,11 +248,42 @@ async function listEmails(mb) {
   return (j && j.code === 0 && j.data && Array.isArray(j.data.emails)) ? j.data.emails : [];
 }
 
+let tokenReadBroken = false;
+
+async function probeTokenRead(mb) {
+  if (!mb || mb.mode !== 'token') return false;
+  for (let i = 0; i < EMAIL_VARIANTS.length; i++) {
+    const idx = (emailVariantIdx + i) % EMAIL_VARIANTS.length;
+    try {
+      const r = await mbFetch('GET', EMAIL_VARIANTS[idx].path(mb), { auth: mb.authToken });
+      const j = await jsonOf(r);
+      if (r.ok && j && (j.code === 0 || j.code === undefined)) {
+        emailVariantIdx = idx;
+        return true;
+      }
+    } catch { /* ignore */ }
+  }
+  return false;
+}
+
 /* ---------------- 对外接口 ---------------- */
 
-/** 创建邮箱（token 池优先轮询；全不可用回退游客）。返回 { id, email, token, mode, authToken? } 或 null */
+/** 创建邮箱（token 池优先轮询，建完先探测读信端点是否可用；读信 404/不可用自动回退游客）。返回 { id, email, token, mode, authToken? } 或 null */
 export async function createMailbox(log) {
-  const created = (await tokenCreate(log)) || (await guestCreate(log));
+  if (!tokenReadBroken) {
+    const tok = await tokenCreate(log);
+    if (tok) {
+      if (await probeTokenRead(tok)) {
+        tempMailbox = tok;
+        return tempMailbox;
+      }
+      tokenReadBroken = true;
+      log && log('MAIL', '肥猫猫: 账号态读信端点不可用（404/405），自动切换游客临时邮箱收信');
+    }
+  } else {
+    log && log('MAIL', '肥猫猫: 账号态读信不可用 → 直接使用游客临时邮箱');
+  }
+  const created = await guestCreate(log);
   tempMailbox = created || null;
   return tempMailbox;
 }
