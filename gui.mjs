@@ -888,6 +888,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/proxy/key') return await handleProxyKeySave(req, res);
     if (req.method === 'GET' && p === '/api/proxy/profile') return handleProfileGet(res);
     if (req.method === 'POST' && p === '/api/proxy/profile') return await handleProfileSave(req, res);
+    if (req.method === 'GET' && p === '/api/plugin-proxy/status') return json(res, 200, await probePluginProxy());
+    if (req.method === 'POST' && p === '/api/plugin-proxy/start') return await handlePluginProxyStart(res);
+    if (req.method === 'POST' && p === '/api/plugin-proxy/stop') return await handlePluginProxyStop(res);
     if (req.method === 'GET' && p === '/api/proxy/usage') return json(res, 200, await proxyUsageStatus());
     if (req.method === 'GET' && p === '/api/usage') return json(res, 200, { file: usageView(), live: await proxyUsageStatus() });
     if (req.method === 'GET' && p === '/api/inspect/report') return json(res, 200, inspectReport());
@@ -956,7 +959,7 @@ function handleProxyKeyGet(res) {
 async function handleProxyKeySave(req, res) {
   let body;
   try { body = await readBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
-  const raw = typeof body.key === 'string' ? body.key.trim() : '';
+    const raw = typeof body.key === 'string' ? body.key.trim() : '';
   if (body.generate || !raw) {
     // 留空 / 点「随机生成」：生成新 key
     const key = `sk-mistral-${randomUUID().replace(/-/g, '')}`;
@@ -1056,6 +1059,74 @@ async function autoStartProxy() {
   }
 }
 
+/* ============================== 插件反代 (magpie-plugin :8799) 联动 ============================== */
+const PLUGIN_PROXY_PORT = 8799;
+let pluginProxyProc = null;
+
+async function probePluginProxy(port = PLUGIN_PROXY_PORT) {
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/admin/pool`, { signal: AbortSignal.timeout(1500) });
+    if (r.ok) {
+      const d = await r.json();
+      return {
+        running: true,
+        port,
+        managed: Boolean(pluginProxyProc && !pluginProxyProc.killed),
+        version: d.version || null,
+        total: d.total ?? 0,
+        available: d.available ?? 0,
+      };
+    }
+  } catch {}
+  return { running: false, port, managed: false };
+}
+
+async function handlePluginProxyStart(res) {
+  const cur = await probePluginProxy();
+  if (cur.running) return json(res, 200, { ok: true, alreadyRunning: true, ...cur });
+
+  const scriptPath = path.join(ROOT, 'magpie-plugin', 'src', 'proxy-server.mjs');
+  if (!existsSync(scriptPath)) {
+    return json(res, 404, { error: '未找到 magpie-plugin/src/proxy-server.mjs' });
+  }
+  const args = [scriptPath, '--port', String(PLUGIN_PROXY_PORT)];
+  if (existsSync(path.join(ROOT, 'accounts.json'))) {
+    args.push('--accounts', path.join(ROOT, 'accounts.json'));
+  }
+  const child = spawn(process.execPath, args, {
+    cwd: ROOT,
+    stdio: 'ignore',
+    detached: false,
+  });
+  pluginProxyProc = child;
+  child.once('exit', () => {
+    if (pluginProxyProc === child) pluginProxyProc = null;
+  });
+
+  for (let i = 0; i < 24; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    const st = await probePluginProxy();
+    if (st.running) return json(res, 200, { ok: true, ...st });
+    if (child.exitCode !== null) break;
+  }
+  return json(res, 500, { error: '插件反代 (8799) 启动超时或已退出' });
+}
+
+async function handlePluginProxyStop(res) {
+  if (pluginProxyProc && !pluginProxyProc.killed) {
+    try {
+      if (process.platform === 'win32') {
+        execFileSync('taskkill', ['/PID', String(pluginProxyProc.pid), '/T', '/F'], { stdio: 'ignore' });
+      } else {
+        pluginProxyProc.kill('SIGTERM');
+      }
+    } catch {}
+    pluginProxyProc = null;
+    return json(res, 200, { ok: true, message: '已停止内置插件反代 (8799)' });
+  }
+  return json(res, 400, { error: '当前 8799 进程由外部启动（如 Magpie），请在外部停止' });
+}
+
 server.on('error', async (e) => {
   if (e.code === 'EADDRINUSE') {
     // 端口已被占用：探测是否是本项目的另一个 GUI 实例，是则直接开浏览器复用
@@ -1095,6 +1166,9 @@ server.listen(PORT, HOST, () => {
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     for (const t of tasks.values()) if (t.status === 'running') killTask(t);
+    if (pluginProxyProc && !pluginProxyProc.killed) {
+      try { pluginProxyProc.kill('SIGTERM'); } catch {}
+    }
     setTimeout(() => process.exit(0), 300);
   });
 }

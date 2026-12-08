@@ -210,6 +210,7 @@ textarea{resize:vertical;min-height:240px;font-family:ui-monospace,Consolas,mono
       <button class="nav-item" data-view="cards"><span class="ico">💳</span><span>卡池管理</span></button>
       <button class="nav-item" data-view="accounts"><span class="ico">👥</span><span>账号库</span></button>
       <button class="nav-item" data-view="usage"><span class="ico">📈</span><span>用量看板</span></button>
+      <button class="nav-item" data-view="pool"><span class="ico">🔌</span><span>插件反代面板</span></button>
       <button class="nav-item" data-view="logs"><span class="ico">📜</span><span>运行日志</span></button>
     </nav>
     <div class="side-foot">
@@ -599,6 +600,27 @@ textarea{resize:vertical;min-height:240px;font-family:ui-monospace,Consolas,mono
         </div>
       </section>
 
+      <!-- ================= 插件反代面板 (/panel) ================= -->
+      <section class="view" id="view-pool" hidden style="max-width:100%;height:100%;gap:12px">
+        <div class="card" style="padding:12px 16px">
+          <div class="row" style="flex-wrap:wrap;gap:10px">
+            <span class="dot" id="pluginDot"></span>
+            <b id="pluginStatusText">正在检测 127.0.0.1:8799 插件反代...</b>
+            <span class="muted small" id="pluginVerText"></span>
+            <div class="spacer"></div>
+            <button class="btn primary" id="btnPluginStart" style="padding:7px 14px;font-size:12.5px">▶ 启动 8799 插件反代</button>
+            <button class="btn danger" id="btnPluginStop" style="padding:7px 14px;font-size:12.5px" disabled>⏹ 停止</button>
+            <button class="btn ghost" id="btnPluginReload" style="padding:7px 14px;font-size:12.5px">🔄 刷新面板</button>
+          </div>
+        </div>
+        <div class="card" id="pluginPanelEmpty" style="text-align:center;padding:42px 24px">
+          <h2 style="margin:0 0 8px">插件反代服务（127.0.0.1:8799）尚未运行</h2>
+          <p class="muted" style="margin:0 0 18px">统一在主面板中管理账号池调度、DuckDuckGo 联网、Cloudflare 手动过盾、全量余额与一键热更新。</p>
+          <button class="btn primary" id="btnPluginStartEmpty">🚀 一键启动内置插件反代并加载面板</button>
+        </div>
+        <iframe id="pluginPanelFrame" hidden style="flex:1;width:100%;min-height:760px;border:1px solid var(--border);border-radius:var(--radius);background:#0f172a"></iframe>
+      </section>
+
       <!-- ================= 运行日志 ================= -->
       <section class="view" id="view-logs" hidden>
         <div class="card">
@@ -637,6 +659,7 @@ const VIEWS = {
   cards: ['卡池管理', '维护 cards.txt —— batch_register 会自动收集 cards*.txt'],
   accounts: ['账号库', 'accounts.json 只读视图（密码与 CVC 不会下发到浏览器）'],
   usage: ['用量看板', 'Tokens 消耗统计与反代状态 —— 反代随 GUI 启动自动开启（多账号 Pro 优先轮询）'],
+  pool: ['插件反代面板', '内置整合 magpie-plugin /panel（调度策略 / 联网搜索 / CF 手动过盾 / 实时余额 / 在线热更新）'],
   logs: ['运行日志', 'batch_logs/*.log 与 batch_results.json'],
 };
 
@@ -651,6 +674,7 @@ function setView(name) {
   if (name === 'logs') loadLogs();
   if (name === 'cards') { loadCards(); loadMailTokens(); }
   if (name === 'usage') { loadProxyPool(); loadUsage(); loadProxyKey(); }
+  if (name === 'pool') { refreshPluginPanel(true); }
 }
 
 async function api(path, opts) {
@@ -1754,6 +1778,79 @@ $('#pProfileDesktop').addEventListener('change', (e) => saveProfile(e.target.che
 $('#btnUsageRefresh').addEventListener('click', loadUsage);
 
 $('#btnLogsRefresh').addEventListener('click', loadLogs);
+
+/* ---------------- 插件反代面板 (/panel 整合) ---------------- */
+async function refreshPluginPanel(loadIfNeeded = false) {
+  const dot = $('#pluginDot');
+  const txt = $('#pluginStatusText');
+  const ver = $('#pluginVerText');
+  const btnStart = $('#btnPluginStart');
+  const btnStop = $('#btnPluginStop');
+  const empty = $('#pluginPanelEmpty');
+  const frame = $('#pluginPanelFrame');
+  try {
+    const st = await api('/api/plugin-proxy/status');
+    if (st.running) {
+      const targetUrl = 'http://127.0.0.1:' + (st.port || 8799) + '/panel';
+      dot.className = 'dot on';
+      txt.textContent = '插件反代在线 · 127.0.0.1:' + (st.port || 8799) + '（' + (st.available ?? 0) + ' / ' + (st.total ?? 0) + ' 账号）';
+      ver.textContent = st.version ? ('v' + st.version) : '';
+      btnStart.disabled = true;
+      btnStop.disabled = !st.managed;
+      btnStop.title = st.managed ? '停止由本控制台启动的 8799 进程' : '当前由 Magpie 或外部进程托管，请在外部停止';
+      empty.hidden = true;
+      frame.hidden = false;
+      if (loadIfNeeded || !frame.getAttribute('src')) {
+        frame.src = targetUrl;
+      }
+      return;
+    }
+  } catch {}
+  dot.className = 'dot';
+  txt.textContent = '插件反代未运行（127.0.0.1:8799）';
+  ver.textContent = '';
+  btnStart.disabled = false;
+  btnStop.disabled = true;
+  empty.hidden = false;
+  frame.hidden = true;
+}
+
+async function startPluginProxy() {
+  const b1 = $('#btnPluginStart');
+  const b2 = $('#btnPluginStartEmpty');
+  b1.disabled = true;
+  b2.disabled = true;
+  try {
+    await api('/api/plugin-proxy/start', { method: 'POST' });
+    toast('插件反代 (8799) 已启动');
+    $('#pluginPanelFrame').src = 'http://127.0.0.1:8799/panel?_=' + Date.now();
+    await refreshPluginPanel(true);
+  } catch (e) {
+    toast(e.message, 'err');
+    await refreshPluginPanel(false);
+  } finally {
+    b2.disabled = false;
+  }
+}
+
+async function stopPluginProxy() {
+  try {
+    const r = await api('/api/plugin-proxy/stop', { method: 'POST' });
+    toast(r.message || '已停止插件反代');
+    await refreshPluginPanel(false);
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
+$('#btnPluginStart').addEventListener('click', startPluginProxy);
+$('#btnPluginStartEmpty').addEventListener('click', startPluginProxy);
+$('#btnPluginStop').addEventListener('click', stopPluginProxy);
+$('#btnPluginReload').addEventListener('click', () => {
+  const frame = $('#pluginPanelFrame');
+  if (frame && !frame.hidden) frame.src = 'http://127.0.0.1:8799/panel?_=' + Date.now();
+  else refreshPluginPanel(true);
+});
 
 /* ---------------- 启动 ---------------- */
 (async function init() {
