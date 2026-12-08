@@ -438,6 +438,7 @@ function spawnTask(action, script, args) {
   const child = spawn(process.execPath, [script, ...args], {
     cwd: ROOT,
     env: { ...process.env, FORCE_COLOR: '0' },
+    detached: process.platform !== 'win32',
   });
   t.child = child;
   child.stdout.setEncoding('utf8');
@@ -455,14 +456,38 @@ function spawnTask(action, script, args) {
   return t;
 }
 
+function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  if (process.platform === 'win32') {
+    try {
+      const tk = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      tk.on('error', () => {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      });
+    } catch {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+    return;
+  }
+  // Linux / macOS: 杀整个进程组（detached 子进程），兜底单进程 SIGTERM -> SIGKILL
+  try {
+    process.kill(-child.pid, 'SIGTERM');
+  } catch {
+    try { child.kill('SIGTERM'); } catch { /* ignore */ }
+  }
+  const pid = child.pid;
+  const t = setTimeout(() => {
+    try { process.kill(-pid, 'SIGKILL'); } catch {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+    }
+  }, 2000);
+  t.unref?.();
+}
+
 function killTask(t) {
   if (!t.child || t.status !== 'running') return false;
   t.stopped = true;
-  try {
-    spawn('taskkill', ['/pid', String(t.child.pid), '/T', '/F'], { stdio: 'ignore' });
-  } catch {
-    try { t.child.kill('SIGKILL'); } catch { /* ignore */ }
-  }
+  killProcessTree(t.child);
   return true;
 }
 
@@ -915,15 +940,24 @@ const server = createServer(async (req, res) => {
 
 function openBrowser(url) {
   try {
-    const edge = [
-      'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-      'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-    ].find((p) => existsSync(p));
-    if (edge) {
-      // Edge 应用模式：无地址栏，接近原生窗口
-      spawn(edge, [`--app=${url}`, '--window-size=1440,920'], { stdio: 'ignore', detached: true }).unref();
+    if (process.platform === 'win32') {
+      const edge = [
+        'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+        'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+      ].find((p) => existsSync(p));
+      const p = edge
+        ? spawn(edge, [`--app=${url}`, '--window-size=1440,920'], { stdio: 'ignore', detached: true })
+        : spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', detached: true });
+      p.on('error', () => {});
+      p.unref();
+    } else if (process.platform === 'darwin') {
+      const p = spawn('open', [url], { stdio: 'ignore', detached: true });
+      p.on('error', () => {});
+      p.unref();
     } else {
-      spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', detached: true }).unref();
+      const p = spawn('xdg-open', [url], { stdio: 'ignore', detached: true });
+      p.on('error', () => {});
+      p.unref();
     }
   } catch { /* ignore */ }
 }
@@ -1096,7 +1130,7 @@ async function handlePluginProxyStart(res) {
   const child = spawn(process.execPath, args, {
     cwd: ROOT,
     stdio: 'ignore',
-    detached: false,
+    detached: process.platform !== 'win32',
   });
   pluginProxyProc = child;
   child.once('exit', () => {
@@ -1114,13 +1148,7 @@ async function handlePluginProxyStart(res) {
 
 async function handlePluginProxyStop(res) {
   if (pluginProxyProc && !pluginProxyProc.killed) {
-    try {
-      if (process.platform === 'win32') {
-        execFileSync('taskkill', ['/PID', String(pluginProxyProc.pid), '/T', '/F'], { stdio: 'ignore' });
-      } else {
-        pluginProxyProc.kill('SIGTERM');
-      }
-    } catch {}
+    killProcessTree(pluginProxyProc);
     pluginProxyProc = null;
     return json(res, 200, { ok: true, message: '已停止内置插件反代 (8799)' });
   }

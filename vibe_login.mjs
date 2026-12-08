@@ -146,7 +146,11 @@ async function waitExit(ms) {
 }
 
 function killImage(force) {
-  spawnSync('taskkill', force ? ['/F', '/IM', IMAGE] : ['/IM', IMAGE], { encoding: 'utf8', timeout: 15000 });
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', force ? ['/F', '/IM', IMAGE] : ['/IM', IMAGE], { encoding: 'utf8', timeout: 15000 });
+  } else {
+    spawnSync('pkill', force ? ['-9', '-f', IMAGE] : ['-f', IMAGE], { encoding: 'utf8', timeout: 15000 });
+  }
 }
 
 function launchVibe(exe) {
