@@ -1761,19 +1761,74 @@ export function createPoolEngine(options = {}) {
       });
       return jsonRes(200, { ok: true, ...data });
     }
+    if (method === 'GET' && path === '/admin/balances/query/status') {
+      return jsonRes(200, { ok: true, job: balanceQueryJob });
+    }
     if (method === 'POST' && path === '/admin/balances/query') {
       let body = {};
       try { body = await readJsonBody(); } catch {}
-      try {
-        const res = await queryBalances({
-          emails: Array.isArray(body?.emails) ? body.emails : null,
-          live: body?.live !== false,
-          concurrency: body?.concurrency,
-          timeoutMs: body?.timeoutMs,
-          writeBack: body?.writeBack !== false,
-          pruneZero: body?.pruneZero === true,
-          dryRun: body?.dryRun === true,
+      const queryOpts = {
+        emails: Array.isArray(body?.emails) ? body.emails : null,
+        live: body?.live !== false,
+        concurrency: body?.concurrency,
+        timeoutMs: body?.timeoutMs,
+        writeBack: body?.writeBack !== false,
+        pruneZero: body?.pruneZero === true,
+        dryRun: body?.dryRun === true,
+      };
+      if (body?.async === true) {
+        if (balanceQueryJob?.running) {
+          return jsonRes(200, { ok: true, alreadyRunning: true, job: balanceQueryJob });
+        }
+        const estTotal = Array.isArray(queryOpts.emails) ? queryOpts.emails.length : Object.keys(allAccounts || {}).length;
+        balanceQueryJob = {
+          running: true,
+          completed: 0,
+          total: estTotal,
+          succeeded: 0,
+          failed: 0,
+          startedAt: Date.now(),
+          finishedAt: 0,
+          error: null,
+          result: null,
+        };
+        Promise.resolve().then(async () => {
+          try {
+            const res = await queryBalances({
+              ...queryOpts,
+              onProgress: ({ completed, total, item }) => {
+                if (!balanceQueryJob) return;
+                balanceQueryJob.completed = completed;
+                balanceQueryJob.total = total;
+                if (item?.ok) balanceQueryJob.succeeded++;
+                else balanceQueryJob.failed++;
+              },
+            });
+            if (balanceQueryJob) {
+              balanceQueryJob.running = false;
+              balanceQueryJob.finishedAt = Date.now();
+              balanceQueryJob.result = {
+                total: res.total,
+                liveSucceeded: res.liveSucceeded,
+                liveFailed: res.liveFailed,
+                totalRemaining: res.totalRemaining,
+                currency: res.currency,
+                zeroBalanceCount: res.zeroBalanceCount,
+                totalsByCurrency: res.totalsByCurrency,
+              };
+            }
+          } catch (e) {
+            if (balanceQueryJob) {
+              balanceQueryJob.running = false;
+              balanceQueryJob.finishedAt = Date.now();
+              balanceQueryJob.error = e.message || String(e);
+            }
+          }
         });
+        return jsonRes(202, { ok: true, started: true, job: balanceQueryJob });
+      }
+      try {
+        const res = await queryBalances(queryOpts);
         return jsonRes(200, { ok: true, ...res });
       } catch (e) {
         return jsonRes(500, { error: { message: e.message || String(e), type: 'balance_query_error' } });
@@ -2301,6 +2356,8 @@ export function createPoolEngine(options = {}) {
     return map;
   }
 
+  let balanceQueryJob = null;
+
   async function queryBalances(opts = {}) {
     const hasDisk = Boolean(accountsFile && existsSync(accountsFile));
     const memMap = hasDisk ? null : buildInMemoryAccountsMap();
@@ -2314,6 +2371,7 @@ export function createPoolEngine(options = {}) {
       writeBack: hasDisk && opts.writeBack !== false,
       pruneZero: opts.pruneZero === true,
       dryRun: opts.dryRun === true,
+      onProgress: opts.onProgress || null,
     });
     if (!hasDisk) {
       const byEmail = new Map(res.items.map((it) => [it.email, it]));

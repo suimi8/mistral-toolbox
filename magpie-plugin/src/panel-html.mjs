@@ -731,11 +731,20 @@ async function queryAllBalances() {
   const toast = el('balStatusToast');
   b1.disabled = true;
   b2.disabled = true;
-  toast.textContent = '正在联网查询全部账号余额，请稍候...';
+  toast.textContent = '正在启动联网查额任务...';
   toast.style.color = 'var(--muted)';
   try {
-    const d = await api('/admin/balances/query', { method: 'POST', body: JSON.stringify({ live: true, concurrency: 5 }) });
-    const msg = '查询完成：成功 ' + d.liveSucceeded + ' / ' + d.total + '，总剩余 ' + Number(d.totalRemaining || 0).toFixed(2) + ' ' + (d.currency || 'EUR') + '，零余额 ' + (d.zeroBalanceCount || 0) + ' 个';
+    const start = await api('/admin/balances/query', { method: 'POST', body: JSON.stringify({ live: true, concurrency: 6, async: true }) });
+    let job = start.job;
+    while (job && job.running) {
+      toast.textContent = '正在联网查询全部账号余额：' + (job.completed || 0) + ' / ' + (job.total || '?') + '（成功 ' + (job.succeeded || 0) + ' / 失败 ' + (job.failed || 0) + '）...';
+      await new Promise((r) => setTimeout(r, 1000));
+      const st = await api('/admin/balances/query/status');
+      job = st.job;
+    }
+    if (job && job.error) throw new Error(job.error);
+    const d = (job && job.result) || start;
+    const msg = '查询完成：成功 ' + (d.liveSucceeded || 0) + ' / ' + (d.total || 0) + '，总剩余 ' + Number(d.totalRemaining || 0).toFixed(2) + ' ' + (d.currency || 'EUR') + '，零余额 ' + (d.zeroBalanceCount || 0) + ' 个';
     toast.textContent = msg;
     toast.style.color = 'var(--ok)';
     await refreshStatus();
