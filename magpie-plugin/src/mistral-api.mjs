@@ -24,6 +24,7 @@ import tls from 'node:tls';
 import dns from 'node:dns';
 import { createHash, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
+import { normalizeProxyUrl, openProxyTunnel, resolveProxyFromEnv } from './proxy-tunnel.mjs';
 
 const DEFAULT_ORIGIN = 'https://chat.mistral.ai';
 const AUTH_ORIGIN = 'https://auth.mistral.ai';
@@ -123,14 +124,15 @@ function detectClientProfile() {
 }
 
 let proxyUrl = null;
-export function setChatProxy(url) { proxyUrl = url ? String(url).trim() : null; }
+export function setChatProxy(url) { proxyUrl = url ? normalizeProxyUrl(url) : null; }
 export function getChatProxy() { return proxyUrl || detectProxy(); }
 
 function detectProxy() {
   if (proxyUrl) return proxyUrl;
   const i = process.argv.indexOf('--proxy');
-  if (i >= 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--')) return (proxyUrl = process.argv[i + 1]);
-  if (process.env.MISTRAL_PROXY) return (proxyUrl = process.env.MISTRAL_PROXY);
+  if (i >= 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--')) return (proxyUrl = normalizeProxyUrl(process.argv[i + 1]));
+  const envProxy = resolveProxyFromEnv(undefined, new URL(upstreamOrigin).hostname);
+  if (envProxy) return (proxyUrl = envProxy);
   return null;
 }
 
@@ -185,39 +187,22 @@ export function buildModelConfig({ model, reasoningEffort, temperature } = {}) {
   return cfg;
 }
 
-/** 建立 http2 会话：无代理直连；有代理先 CONNECT 隧道再 TLS 升级 */
+/** 建立 http2 会话：无代理直连；有代理支持 HTTP/HTTPS/SOCKS5/SOCKS5h/SOCKS4/SOCKS4a 隧道再 TLS 升级 */
 async function connectH2(proxy) {
   if (!proxy) return connect(upstreamOrigin, { protocol: 'https:' });
+  const targetHost = new URL(upstreamOrigin).hostname;
+  const socket = await openProxyTunnel({ proxy, targetHost, targetPort: 443, timeoutMs: 20000 });
   return new Promise((resolve, reject) => {
-    const targetHost = new URL(upstreamOrigin).hostname;
-    const u = new URL(proxy);
-    const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
-    const socket = net.connect(port, u.hostname);
-    socket.setTimeout(20000, () => { socket.destroy(); reject(new Error('代理连接超时')); });
-    socket.once('error', (e) => reject(new Error('代理连接失败: ' + e.message)));
-    socket.once('connect', () => {
-      const auth = u.username
-        ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password || '')}`).toString('base64')}\r\n`
-        : '';
-      socket.write(`CONNECT ${targetHost}:443 HTTP/1.1\r\nHost: ${targetHost}:443\r\n${auth}\r\n`);
+    const tlsSock = tls.connect({ socket, servername: targetHost, ALPNProtocols: ['h2'] });
+    tlsSock.once('error', (e) => {
+      try { socket.destroy(); } catch {}
+      reject(new Error('TLS 握手失败: ' + e.message));
     });
-    let buf = '';
-    const onData = (chunk) => {
-      buf += chunk.toString('latin1');
-      const idx = buf.indexOf('\r\n\r\n');
-      if (idx < 0) return;
-      socket.off('data', onData);
-      socket.setTimeout(0);
-      if (!/^HTTP\/1\.[01] 200/.test(buf)) { socket.destroy(); reject(new Error('代理 CONNECT 失败: ' + buf.split('\r\n')[0])); return; }
-      const tlsSock = tls.connect({ socket, servername: targetHost, ALPNProtocols: ['h2'] });
-      tlsSock.once('error', (e) => reject(new Error('TLS 握手失败: ' + e.message)));
-      tlsSock.once('secureConnect', () => {
-        try {
-          resolve(connect(upstreamOrigin, { protocol: 'https:', createConnection: () => tlsSock }));
-        } catch (e) { reject(e); }
-      });
-    };
-    socket.on('data', onData);
+    tlsSock.once('secureConnect', () => {
+      try {
+        resolve(connect(upstreamOrigin, { protocol: 'https:', createConnection: () => tlsSock }));
+      } catch (e) { reject(e); }
+    });
   });
 }
 

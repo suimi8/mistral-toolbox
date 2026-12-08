@@ -19,6 +19,7 @@ import tls from 'node:tls';
 import { loadAccountsFile, loadCardPool, parseCardLine, upsertAccountRecord } from './account-store.mjs';
 import { createMailboxClient } from './mailbox.mjs';
 import { fetchBudget, fetchSession, getCfClearance } from './mistral-api.mjs';
+import { openProxyTunnel } from './proxy-tunnel.mjs';
 
 export const DEFAULT_PROMO_CODE = 'MISTRALVIBE';
 export const ADDRESSABLAB_UK = 'https://addresslab.net/zh/uk-address-generator/';
@@ -110,96 +111,78 @@ async function withRetry(fn, { retries = 3, baseMs = 900, label = '', signal = n
   throw lastErr;
 }
 
-/** 通过 HTTP CONNECT 隧道发起 HTTPS 请求（无第三方依赖） */
+/** 通过通用代理隧道（HTTP/HTTPS/SOCKS5/SOCKS4）发起 HTTPS 请求（无第三方依赖） */
 function proxyHttpsRequest(method, urlStr, { headers, body, proxy, timeoutMs = 45000, signal = null }) {
   const target = new URL(urlStr);
-  const p = new URL(proxy);
-  const proxyPort = Number(p.port || (p.protocol === 'https:' ? 443 : 80));
+  const targetPort = Number(target.port || (target.protocol === 'https:' ? 443 : 80));
 
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('已取消')); return; }
-    const sock = net.connect(proxyPort, p.hostname);
     let done = false;
+    let sock = null;
     let tlsSock = null;
     const finishErr = (err) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      try { tlsSock?.destroy(); sock.destroy(); } catch {}
+      signal?.removeEventListener('abort', onAbort);
+      try { tlsSock?.destroy(); sock?.destroy(); } catch {}
       reject(err);
     };
     const timer = setTimeout(() => finishErr(new Error('代理请求超时')), timeoutMs);
     const onAbort = () => finishErr(new Error('已取消'));
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    sock.once('error', (e) => finishErr(new Error(`代理连接失败: ${e.message}`)));
-    sock.once('connect', () => {
-      const targetPort = Number(target.port || (target.protocol === 'https:' ? 443 : 80));
-      const auth = p.username
-        ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(p.username)}:${decodeURIComponent(p.password || '')}`).toString('base64')}\r\n`
-        : '';
-      sock.write(`CONNECT ${target.hostname}:${targetPort} HTTP/1.1\r\nHost: ${target.hostname}:${targetPort}\r\n${auth}\r\n`);
-    });
-
-    let buf = '';
-    const onConnectData = (chunk) => {
-      buf += chunk.toString('latin1');
-      const idx = buf.indexOf('\r\n\r\n');
-      if (idx < 0) return;
-      sock.off('data', onConnectData);
-      if (!/^HTTP\/1\.[01] 200/.test(buf)) {
-        finishErr(new Error(`代理 CONNECT 失败: ${buf.split('\r\n')[0]}`));
-        return;
-      }
-
-      const sendReq = (connOpts) => {
-        const mod = target.protocol === 'https:' ? https : http;
-        const req = mod.request({
-          hostname: target.hostname,
-          port: target.port || (target.protocol === 'https:' ? 443 : 80),
-          path: `${target.pathname}${target.search}`,
-          method,
-          headers,
-          ...connOpts,
-        }, (res) => {
-          const chunks = [];
-          res.on('data', (c) => chunks.push(c));
-          res.on('end', () => {
-            if (done) return;
-            done = true;
-            clearTimeout(timer);
-            signal?.removeEventListener('abort', onAbort);
-            const rawSetCookie = res.headers['set-cookie'];
-            const setCookies = Array.isArray(rawSetCookie) ? rawSetCookie : (rawSetCookie ? [rawSetCookie] : []);
-            const hdrs = new Headers();
-            for (const [k, v] of Object.entries(res.headers)) {
-              if (k.toLowerCase() === 'set-cookie' || v == null) continue;
-              hdrs.set(k, Array.isArray(v) ? v.join(', ') : String(v));
-            }
-            const textBody = Buffer.concat(chunks).toString('utf8');
-            resolve({
-              status: res.statusCode || 0,
-              ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300,
-              headers: hdrs,
-              getSetCookies: () => setCookies,
-              text: async () => textBody,
-            });
+    const sendReq = (connOpts) => {
+      const mod = target.protocol === 'https:' ? https : http;
+      const req = mod.request({
+        hostname: target.hostname,
+        port: targetPort,
+        path: `${target.pathname}${target.search}`,
+        method,
+        headers,
+        ...connOpts,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          const rawSetCookie = res.headers['set-cookie'];
+          const setCookies = Array.isArray(rawSetCookie) ? rawSetCookie : (rawSetCookie ? [rawSetCookie] : []);
+          const hdrs = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (k.toLowerCase() === 'set-cookie' || v == null) continue;
+            hdrs.set(k, Array.isArray(v) ? v.join(', ') : String(v));
+          }
+          const textBody = Buffer.concat(chunks).toString('utf8');
+          resolve({
+            status: res.statusCode || 0,
+            ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300,
+            headers: hdrs,
+            getSetCookies: () => setCookies,
+            text: async () => textBody,
           });
         });
-        req.on('error', finishErr);
-        if (body !== undefined && body !== null) req.write(body);
-        req.end();
-      };
+      });
+      req.on('error', finishErr);
+      if (body !== undefined && body !== null) req.write(body);
+      req.end();
+    };
 
+    openProxyTunnel({ proxy, targetHost: target.hostname, targetPort, timeoutMs, signal }).then((tunnelSock) => {
+      if (done) { try { tunnelSock.destroy(); } catch {} return; }
+      sock = tunnelSock;
       if (target.protocol === 'https:') {
         tlsSock = tls.connect({ socket: sock, servername: target.hostname });
         tlsSock.once('error', finishErr);
-        tlsSock.once('secureConnect', () => sendReq({ createConnection: () => tlsSock }));
+        tlsSock.once('secureConnect', () => sendReq({ createConnection: () => tlsSock, agent: false }));
       } else {
-        sendReq({ createConnection: () => sock });
+        sendReq({ createConnection: () => sock, agent: false });
       }
-    };
-    sock.on('data', onConnectData);
+    }).catch(finishErr);
   });
 }
 

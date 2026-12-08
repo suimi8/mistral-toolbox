@@ -14,6 +14,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { URL } from 'node:url';
 import zlib from 'node:zlib';
+import { openProxyTunnel, resolveProxyFromEnv } from './proxy-tunnel.mjs';
 
 const DEFAULT_TIMEOUT_MS = 12000;
 const EDGE_TIMEOUT_MS = 5000;
@@ -177,19 +178,12 @@ function createSafeLookup() {
   };
 }
 
-function resolveProxyUrl(proxyOpt) {
-  if (proxyOpt === false || proxyOpt === 'direct') return null;
-  if (typeof proxyOpt === 'string' && proxyOpt.trim() && proxyOpt !== 'auto') {
-    return proxyOpt.trim();
+function resolveProxyUrl(proxyOpt, targetHost = '') {
+  try {
+    return resolveProxyFromEnv(proxyOpt, targetHost);
+  } catch {
+    return null;
   }
-  return (
-    process.env.MISTRAL_PROXY ||
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy ||
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy ||
-    null
-  );
 }
 
 function createDecompressor(ce) {
@@ -270,16 +264,9 @@ function readStreamWithLimit(res, { maxBytes = DEFAULT_MAX_BYTES, signal = null 
 
 function sendViaConnectProxy(u, { method, headers, body, proxyUrl, timeoutMs, maxBytes, signal }) {
   return new Promise((resolveDone, rejectDone) => {
-    let pUrl;
-    try {
-      pUrl = new URL(proxyUrl);
-    } catch {
-      return rejectDone(webToolError(`无效代理地址: ${proxyUrl}`, 400));
-    }
-    const proxyPort = Number(pUrl.port || (pUrl.protocol === 'https:' ? 443 : 80));
     const targetPort = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
-    const sock = net.connect(proxyPort, pUrl.hostname);
     let settled = false;
+    let sock = null;
 
     const cleanup = () => {
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
@@ -288,7 +275,7 @@ function sendViaConnectProxy(u, { method, headers, body, proxyUrl, timeoutMs, ma
       if (settled) return;
       settled = true;
       cleanup();
-      try { sock.destroy(); } catch {}
+      try { sock?.destroy(); } catch {}
       rejectDone(err);
     };
     const onAbort = () => fail(makeAbortError(signal));
@@ -297,74 +284,51 @@ function sendViaConnectProxy(u, { method, headers, body, proxyUrl, timeoutMs, ma
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    sock.setTimeout(timeoutMs, () => fail(new Error(`代理连接超时 (${timeoutMs}ms)`)));
-    sock.on('error', (err) => fail(new Error(`代理连接失败: ${err.message}`)));
+    openProxyTunnel({ proxy: proxyUrl, targetHost: u.hostname, targetPort, timeoutMs, signal }).then((tunnelSock) => {
+      if (settled) { try { tunnelSock.destroy(); } catch {} return; }
+      sock = tunnelSock;
+      const createConn = u.protocol === 'https:'
+        ? () => tls.connect({ socket: sock, servername: u.hostname, ALPNProtocols: ['http/1.1'] })
+        : () => sock;
 
-    sock.once('connect', () => {
-      const auth = pUrl.username || pUrl.password
-        ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(pUrl.username)}:${decodeURIComponent(pUrl.password)}`).toString('base64')}\r\n`
-        : '';
-      sock.write(`CONNECT ${u.hostname}:${targetPort} HTTP/1.1\r\nHost: ${u.hostname}:${targetPort}\r\n${auth}\r\n`);
-      let head = '';
-      const onData = (chunk) => {
-        head += chunk.toString('latin1');
-        const idx = head.indexOf('\r\n\r\n');
-        if (idx < 0) {
-          if (head.length > 8192) fail(new Error('代理 CONNECT 响应过长'));
-          return;
-        }
-        sock.off('data', onData);
-        const statusLine = head.slice(0, head.indexOf('\r\n'));
-        const code = Number(statusLine.split(/\s+/)[1]);
-        if (code !== 200) {
-          fail(new Error(`代理 CONNECT 失败: ${statusLine}`));
-          return;
-        }
-
-        const createConn = u.protocol === 'https:'
-          ? () => tls.connect({ socket: sock, servername: u.hostname, ALPNProtocols: ['http/1.1'] })
-          : () => sock;
-
-        const mod = u.protocol === 'https:' ? https : http;
-        const req = mod.request(
-          {
-            hostname: u.hostname,
-            port: targetPort,
-            path: `${u.pathname}${u.search}`,
-            method,
-            headers: {
-              ...headers,
-              'accept-encoding': 'gzip, deflate, br',
-              connection: 'close',
-            },
-            createConnection: createConn,
-            agent: false,
+      const mod = u.protocol === 'https:' ? https : http;
+      const req = mod.request(
+        {
+          hostname: u.hostname,
+          port: targetPort,
+          path: `${u.pathname}${u.search}`,
+          method,
+          headers: {
+            ...headers,
+            'accept-encoding': 'gzip, deflate, br',
+            connection: 'close',
           },
-          async (res) => {
-            try {
-              const buf = await readStreamWithLimit(res, { maxBytes, signal });
-              if (!settled) {
-                settled = true;
-                cleanup();
-                resolveDone({
-                  status: res.statusCode || 0,
-                  headers: res.headers || {},
-                  text: buf.toString('utf8'),
-                  url: u.toString(),
-                });
-              }
-            } catch (e) {
-              fail(e);
+          createConnection: createConn,
+          agent: false,
+        },
+        async (res) => {
+          try {
+            const buf = await readStreamWithLimit(res, { maxBytes, signal });
+            if (!settled) {
+              settled = true;
+              cleanup();
+              resolveDone({
+                status: res.statusCode || 0,
+                headers: res.headers || {},
+                text: buf.toString('utf8'),
+                url: u.toString(),
+              });
             }
+          } catch (e) {
+            fail(e);
           }
-        );
-        req.setTimeout(timeoutMs, () => fail(new Error(`请求超时 (${timeoutMs}ms)`)));
-        req.on('error', fail);
-        if (body) req.write(body);
-        req.end();
-      };
-      sock.on('data', onData);
-    });
+        }
+      );
+      req.setTimeout(timeoutMs, () => fail(new Error(`请求超时 (${timeoutMs}ms)`)));
+      req.on('error', fail);
+      if (body) req.write(body);
+      req.end();
+    }).catch((err) => fail(webToolError(err.message || String(err), /无效代理|不支持的代理协议|缺少主机名/.test(String(err?.message)) ? 400 : 502)));
   });
 }
 

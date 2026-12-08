@@ -272,8 +272,8 @@ export function renderPanelHtml() {
     </div>
     <div class="row">
       <div class="field">
-        <label>可选：出口代理（仅升级 Pro 通常需要欧洲节点；注册 Free 留空直连）</label>
-        <input type="text" id="regProxy" placeholder="例如 http://127.0.0.1:7897（可留空）" />
+        <label>可选：出口代理（支持 http / https / socks5 / socks5h / socks4 / ip:port:user:pass）</label>
+        <input type="text" id="regProxy" placeholder="例如 socks5h://127.0.0.1:1080 或 http://user:pass@ip:port（可留空）" />
       </div>
       <div class="field" style="max-width:180px">
         <label>Pro 优惠码</label>
