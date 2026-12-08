@@ -1579,7 +1579,7 @@ export function createPoolEngine(options = {}) {
           }
           if (Date.now() - lastSseWriteAt < minGap) return;
           try {
-            safeSinkWrite(': keep-alive\n\n');
+            safeSinkWrite(': keep-alive\n\n' + sse(completionChunk(model, {}, null, cid)));
           } catch {
             clearStreamKeepalives();
           }
@@ -1639,7 +1639,7 @@ export function createPoolEngine(options = {}) {
           graceTimer = null;
           if (streamEnded || signal?.aborted || committed) return;
           commitStreamHeaders();
-          safeSinkWrite(': keep-alive\n\n');
+          safeSinkWrite(': keep-alive\n\n' + sse(completionChunk(model, {}, null, cid)));
         }, streamKeepaliveGraceMs);
         graceTimer.unref?.();
       }
