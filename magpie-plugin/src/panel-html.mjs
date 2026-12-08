@@ -245,6 +245,44 @@ export function renderPanelHtml() {
 
   <div class="card">
     <h2>
+      <span>🌐 多代理 IP 池 &amp; 动态代理提取（HTTP / HTTPS / SOCKS5 / SOCKS4 / 提取 API）</span>
+      <span id="proxyPoolBadge" class="badge">直连（未配置代理池）</span>
+    </h2>
+    <p class="desc">支持配置多条代理 IP 自动轮询容灾（遇 CF 403 / 429 / 超时自动冷却并切换下一 IP），以及动态住宅隧道占位符 <code>{session}</code> 与定时提取 API。</p>
+    <div class="row" style="align-items:flex-start">
+      <div class="field" style="flex:2;min-width:260px">
+        <label>静态多代理列表（每行一条，支持 http://、https://、socks5h://、socks4a://、ip:port:user:pass 与 {session}）</label>
+        <textarea id="proxiesBox" rows="3" placeholder="socks5h://127.0.0.1:1080&#10;http://user-session-{session}:pass@gate.proxy.com:8080&#10;1.2.3.4:8888:user:pass"></textarea>
+      </div>
+      <div style="flex:1;min-width:240px;display:flex;flex-direction:column;gap:10px">
+        <div class="field">
+          <label>调度模式</label>
+          <select id="proxyPoolMode">
+            <option value="sticky">账号绑定优先，未绑定或异常时切代理池 (sticky)</option>
+            <option value="rotate">每次请求轮询切换不同代理 IP (rotate)</option>
+          </select>
+        </div>
+        <div class="row" style="margin-bottom:0">
+          <div class="field" style="flex:2;min-width:160px">
+            <label>动态代理提取 API URL（可选，支持文本/JSON）</label>
+            <input type="text" id="proxyApiUrl" placeholder="https://api.example.com/getip?num=5" />
+          </div>
+          <div class="field" style="max-width:95px">
+            <label>刷新秒数</label>
+            <input type="number" id="proxyApiSec" value="60" min="10" max="3600" />
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="row" style="margin-top:8px;margin-bottom:0">
+      <button type="button" class="btn-primary btn-sm" onclick="saveProxyPool()">💾 保存多代理配置</button>
+      <button type="button" class="btn-ok btn-sm" onclick="fetchDynamicProxyPool()">⚡ 立即拉取动态 IP</button>
+      <span id="proxyPoolToast" class="toast" style="margin-top:0"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
       <span>自动批量注册（Free + Pro 全部自动写入 accounts.json 并入池）</span>
       <span id="jobBadge" class="badge">空闲</span>
     </h2>
@@ -1369,8 +1407,71 @@ async function checkPluginUpdate(showAlert = false) {
   }
 }
 
+async function loadProxies() {
+  try {
+    const d = await api('/admin/proxies');
+    el('proxiesBox').value = d.proxiesText || '';
+    el('proxyPoolMode').value = d.mode === 'rotate' ? 'rotate' : 'sticky';
+    el('proxyApiUrl').value = d.apiUrl || '';
+    el('proxyApiSec').value = d.apiRefreshSec || 60;
+    const badge = el('proxyPoolBadge');
+    if (d.total > 0) {
+      badge.textContent = '共 ' + d.total + ' 条（静态 ' + d.staticCount + ' / 动态 ' + d.dynamicCount + ' · 可用 ' + d.available + '）';
+      badge.className = 'badge badge-ok';
+    } else {
+      badge.textContent = '直连（未配置代理池）';
+      badge.className = 'badge';
+    }
+  } catch {}
+}
+
+async function saveProxyPool() {
+  const toast = el('proxyPoolToast');
+  try {
+    const d = await api('/admin/proxies', {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: el('proxyPoolMode').value,
+        proxiesText: el('proxiesBox').value,
+        apiUrl: el('proxyApiUrl').value.trim(),
+        apiRefreshSec: Number(el('proxyApiSec').value) || 60,
+      }),
+    });
+    toast.textContent = '已保存：当前共 ' + d.total + ' 条代理（可用 ' + d.available + '）';
+    toast.style.color = 'var(--ok)';
+    await loadProxies();
+  } catch (e) {
+    toast.textContent = '保存失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  }
+}
+
+async function fetchDynamicProxyPool() {
+  const toast = el('proxyPoolToast');
+  toast.textContent = '正在拉取动态代理 IP...';
+  toast.style.color = 'var(--muted)';
+  try {
+    await api('/admin/proxies', {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: el('proxyPoolMode').value,
+        proxiesText: el('proxiesBox').value,
+        apiUrl: el('proxyApiUrl').value.trim(),
+        apiRefreshSec: Number(el('proxyApiSec').value) || 60,
+      }),
+    });
+    const d = await api('/admin/proxies/fetch', { method: 'POST' });
+    toast.textContent = '拉取成功：新增/更新 ' + (d.count || 0) + ' 个动态 IP（总可用 ' + (d.summary?.available || 0) + '）';
+    toast.style.color = 'var(--ok)';
+    await loadProxies();
+  } catch (e) {
+    toast.textContent = '拉取失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  }
+}
+
 async function init() {
-  await Promise.all([refreshStatus(), refreshCfStatus(), loadTokens(), loadCards()]);
+  await Promise.all([refreshStatus(), refreshCfStatus(), loadProxies(), loadTokens(), loadCards()]);
   checkPluginUpdate(false);
   setInterval(() => {
     if (!document.hidden) refreshStatus();

@@ -65,6 +65,7 @@ import {
   sendPlanTurn,
   tipHashOf,
 } from './tools-bridge.mjs';
+import { createProxyPoolManager } from './proxy-pool.mjs';
 
 const CONTENT_BUDGETS = [90000, 56000, 32000, 18000];
 
@@ -393,6 +394,10 @@ export function createPoolEngine(options = {}) {
     onCaptured: (info) => saveCfClearance(info),
     defaultProxy: options.proxy || undefined,
     launcher: options.cfManualLauncher || null,
+  });
+  const proxyPool = createProxyPoolManager({
+    dataDir: baseDir,
+    fetchFn: options.proxyFetch || regDefaults.fetchFn || null,
   });
   const proOnly = !!options.proOnly;
   const readStrategyFile = () => {
@@ -1258,7 +1263,9 @@ export function createPoolEngine(options = {}) {
     const cachedChars = Math.max(0, promptChars - newInputChars);
 
     const tried = new Set();
-    const maxAttempts = Math.min(Math.max(pool.length, 1), 20);
+    const failedProxies = new Set();
+    await proxyPool.ensureDynamicReady();
+    const maxAttempts = Math.min(Math.max(pool.length, proxyPool.totalCount(), 1), 20);
     let lastError = null;
     let preferProRetry = false;
     let cfRetries = 0;
@@ -1283,11 +1290,14 @@ export function createPoolEngine(options = {}) {
       tried.add(acc.email);
 
       const m = {};
+      const pickedProxy = chatOpts.proxy
+        ? { proxy: chatOpts.proxy, key: chatOpts.proxy, source: 'request' }
+        : proxyPool.pickProxy({ preferredProxy: acc.proxy, exclude: failedProxies });
       const accChatOpts = {
         ...chatOpts,
         ...(acc.userAgent ? { userAgent: acc.userAgent } : {}),
         ...(acc.cfClearance ? { cfClearance: acc.cfClearance } : {}),
-        ...(acc.proxy ? { proxy: acc.proxy } : {}),
+        ...(pickedProxy?.proxy ? { proxy: pickedProxy.proxy } : (acc.proxy ? { proxy: acc.proxy } : {})),
       };
       const runFreshOnAcc = async (useConv) => (plan
         ? (useConv
@@ -1313,6 +1323,9 @@ export function createPoolEngine(options = {}) {
         usageSeenChars.set(key, promptChars);
         lastCfChallengeAt = null;
         lastCfChallengeMsg = null;
+        if (pickedProxy?.key && pickedProxy.source !== 'request') {
+          proxyPool.markProxyResult(pickedProxy.key, { ok: true });
+        }
         scheduleAccountBalanceRefresh(acc.email, acc);
         return {
           text: r.text,
@@ -1336,14 +1349,23 @@ export function createPoolEngine(options = {}) {
 
         if (e.rateLimited || e.status === 429) {
           preferProRetry = true;
+          if (pickedProxy?.key && pickedProxy.source !== 'request') {
+            proxyPool.markProxyResult(pickedProxy.key, { rateLimited: true });
+            failedProxies.add(pickedProxy.key);
+          }
           if (pool.length > 1) blockAccount(acc, e.retryAfter, '限速');
           conversations.delete(key);
           continue;
         }
         if (e.cfChallenged) {
-          if (cfRetries < 2 && (pool.length > 1 || cfRetries === 0)) {
+          if (pickedProxy?.key && pickedProxy.source !== 'request') {
+            proxyPool.markProxyResult(pickedProxy.key, { cfChallenged: true });
+            failedProxies.add(pickedProxy.key);
+          }
+          const hasAltProxy = proxyPool.totalCount() > failedProxies.size;
+          if (cfRetries < 2 && (pool.length > 1 || hasAltProxy || cfRetries === 0)) {
             cfRetries++;
-            console.log(`[CF 盾] ${acc.email} 遇到临时挑战，退避重试 (${cfRetries}/2)...`);
+            console.log(`[CF 盾] ${acc.email} 遇到临时挑战，退避${hasAltProxy ? '并切换代理 IP ' : ''}重试 (${cfRetries}/2)...`);
             conversations.delete(key);
             if (tried.size >= pool.length) tried.clear();
             await new Promise((r) => setTimeout(r, 700 * cfRetries));
@@ -1363,6 +1385,11 @@ export function createPoolEngine(options = {}) {
           continue;
         }
         if (!e.cfChallenged && (e.transient || e.status <= 0 || e.status >= 500)) {
+          if (pickedProxy?.key && pickedProxy.source !== 'request' && e.status <= 0) {
+            proxyPool.markProxyResult(pickedProxy.key, { networkError: true, reason: e.message });
+            failedProxies.add(pickedProxy.key);
+            if (tried.size >= pool.length && proxyPool.totalCount() > failedProxies.size) tried.clear();
+          }
           console.log(`[重试] 账号 ${acc.email} 上游异常 (${e.message})，切换下一账号...`);
           conversations.delete(key);
           continue;
@@ -1740,6 +1767,19 @@ export function createPoolEngine(options = {}) {
     }
     if (method === 'GET' && (path === '/admin/pool' || path === '/admin/status')) {
       return jsonRes(200, { version: getLocalPluginVersion(), ...poolStatus() });
+    }
+    if (method === 'GET' && path === '/admin/proxies') {
+      return jsonRes(200, { ok: true, ...proxyPool.summary() });
+    }
+    if (method === 'POST' && path === '/admin/proxies') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {}
+      const info = proxyPool.updateSettings(body || {});
+      return jsonRes(200, { ok: true, ...info });
+    }
+    if (method === 'POST' && path === '/admin/proxies/fetch') {
+      const res = await proxyPool.fetchDynamicProxies({ force: true });
+      return jsonRes(res.ok ? 200 : 502, { ...res, summary: proxyPool.summary() });
     }
     if (method === 'GET' && path === '/admin/accounts') {
       return jsonRes(200, accountsSummary());
