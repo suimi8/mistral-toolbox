@@ -471,7 +471,7 @@ function requestViaTlsBridge(bridgePort, cookie, { path, method = 'GET', body = 
     };
     const effectiveIdleMs = Number.isFinite(+idleTimeoutMs) && +idleTimeoutMs > 0
       ? +idleTimeoutMs
-      : (timeoutMs > 0 ? Math.min(timeoutMs, 60_000) : 0);
+      : (timeoutMs > 0 ? Math.min(timeoutMs, 180_000) : 0);
     const maxTotalMs = timeoutMs > 0 ? Math.max(timeoutMs, 600_000) : 0;
     const resetIdle = () => {
       clearTimeout(idleTimer);
@@ -574,7 +574,7 @@ function requestHttpLocal(origin, cookie, { path, method = 'GET', body = null, m
     };
     const effectiveIdleMs = Number.isFinite(+idleTimeoutMs) && +idleTimeoutMs > 0
       ? +idleTimeoutMs
-      : (timeoutMs > 0 ? Math.min(timeoutMs, 60_000) : 0);
+      : (timeoutMs > 0 ? Math.min(timeoutMs, 180_000) : 0);
     const maxTotalMs = timeoutMs > 0 ? Math.max(timeoutMs, 600_000) : 0;
     const headers = buildOfficialHeaders(path, cookie, body, u.host, { userAgent, cfClearance });
     let req = null;
@@ -639,7 +639,7 @@ function requestOn(client, cookie, { path, method = 'GET', body = null, maxRead 
     };
     const effectiveIdleMs = Number.isFinite(+idleTimeoutMs) && +idleTimeoutMs > 0
       ? +idleTimeoutMs
-      : (timeoutMs > 0 ? Math.min(timeoutMs, 60_000) : 0);
+      : (timeoutMs > 0 ? Math.min(timeoutMs, 180_000) : 0);
     const maxTotalMs = timeoutMs > 0 ? Math.max(timeoutMs, 600_000) : 0;
     const forceAbortStream = (resObj) => {
       try { req?.close?.(); } catch {}
@@ -909,6 +909,8 @@ export async function sendChat(cookie, {
     path: '/api/chat',
     method: 'POST',
     body: JSON.stringify(body),
+    timeoutMs: 600_000,
+    idleTimeoutMs: 180_000,
     signal,
     proxy,
     userAgent,

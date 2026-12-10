@@ -27,6 +27,14 @@ _profile_seq = 0
 _PROFILES = ["chrome", "chrome146", "chrome145", "chrome142", "chrome136", "chrome131"]
 
 
+def _create_fresh_session(profile_offset=0):
+    profile = _PROFILES[(_profile_seq + profile_offset) % len(_PROFILES)]
+    try:
+        return requests.Session(impersonate=profile)
+    except Exception:
+        return requests.Session(impersonate="chrome")
+
+
 def _get_session(cookie_str="", proxy=None, reset=False):
     global _profile_seq
     key = (hashlib.sha256(cookie_str.encode("utf-8", "ignore")).hexdigest()[:16], str(proxy or ""))
@@ -43,11 +51,7 @@ def _get_session(cookie_str="", proxy=None, reset=False):
         if sess is not None:
             _sessions.move_to_end(key)
             return sess
-        profile = _PROFILES[_profile_seq % len(_PROFILES)]
-        try:
-            sess = requests.Session(impersonate=profile)
-        except Exception:
-            sess = requests.Session(impersonate="chrome")
+        sess = _create_fresh_session()
         _sessions[key] = sess
         if len(_sessions) > 64:
             _, old = _sessions.popitem(last=False)
@@ -118,24 +122,33 @@ class BridgeHandler(BaseHTTPRequestHandler):
         proxies = {"http": proxy, "https": proxy} if proxy else None
 
         cookie_str = str(payload.get("sessionKey") or req_headers.get("cookie") or "")
-        sess = _get_session(cookie_str, proxy, reset=bool(payload.get("resetSession")))
-        if not getattr(sess, "_warmed", False):
-            sess._warmed = True
-            if url.startswith("https://chat.mistral.ai") and urlparse(url).path != "/work":
-                try:
-                    warm_resp = sess.get(
-                        "https://chat.mistral.ai/work",
-                        headers={"cookie": cookie_str} if cookie_str else {},
-                        proxies=proxies,
-                        timeout=(6, 8),
-                        allow_redirects=False,
-                    )
-                    warm_resp.close()
-                except Exception:
-                    pass
+        is_chat_stream = urlparse(url).path == "/api/chat"
+        ephemeral_sess = False
+        if is_chat_stream:
+            # 流式 /api/chat 使用独立会话，避免与后台 billing.budget 查额或并发请求共享 curl_cffi Session 造成断流
+            sess = _create_fresh_session()
+            ephemeral_sess = True
+        else:
+            sess = _get_session(cookie_str, proxy, reset=bool(payload.get("resetSession")))
+            if not getattr(sess, "_warmed", False):
+                sess._warmed = True
+                if url.startswith("https://chat.mistral.ai") and urlparse(url).path != "/work":
+                    try:
+                        warm_resp = sess.get(
+                            "https://chat.mistral.ai/work",
+                            headers={"cookie": cookie_str} if cookie_str else {},
+                            proxies=proxies,
+                            timeout=(6, 8),
+                            allow_redirects=False,
+                        )
+                        warm_resp.close()
+                    except Exception:
+                        pass
         up_resp = None
+        headers_sent = False
         try:
             data = body.encode("utf-8") if isinstance(body, str) else None
+            effective_total_timeout = max(600.0, timeout_sec) if is_chat_stream else max(30.0, timeout_sec)
             up_resp = sess.request(
                 method,
                 url,
@@ -143,7 +156,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 data=data,
                 proxies=proxies,
                 stream=True,
-                timeout=(15, max(5.0, timeout_sec)),
+                timeout=(20, effective_total_timeout),
                 allow_redirects=False,
             )
             hdrs_dict = {str(k).lower(): str(v) for k, v in up_resp.headers.items()}
@@ -162,6 +175,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Connection", "close")
             self.end_headers()
+            headers_sent = True
 
             for chunk in up_resp.iter_content(chunk_size=None):
                 if not chunk:
@@ -171,21 +185,27 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             pass
         except Exception as e:
-            msg = str(e).encode("utf-8", "replace")
-            try:
-                self.send_response(200)
-                self.send_header("X-Upstream-Status", "-1")
-                self.send_header("X-Upstream-Headers", "e30=")
-                self.send_header("Content-Length", str(len(msg)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(msg)
-            except Exception:
-                pass
+            if not headers_sent:
+                msg = str(e).encode("utf-8", "replace")
+                try:
+                    self.send_response(200)
+                    self.send_header("X-Upstream-Status", "-1")
+                    self.send_header("X-Upstream-Headers", "e30=")
+                    self.send_header("Content-Length", str(len(msg)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(msg)
+                except Exception:
+                    pass
         finally:
             if up_resp is not None:
                 try:
                     up_resp.close()
+                except Exception:
+                    pass
+            if ephemeral_sess:
+                try:
+                    sess.close()
                 except Exception:
                     pass
 
