@@ -21,6 +21,9 @@
 - **双运行模式 & 进程内兜底**：
   - **反代池模式**：默认连接 `http://127.0.0.1:8799/v1`（使用 `proxy_key.txt` 鉴权）；端口未启动时 `autoStart: true` 自动拉起插件内置 `src/proxy-server.mjs`，即使拉起受阻也会自动在插件进程内启动完整账号池兜底（无需独立端口）。
   - **直连 Cookie 模式**：粘贴单/多条 `ory_session_*=...` 或从 `accounts.json` 导入，完全通过插件内虚拟基址运行。
+- **全协议代理、多代理 IP 池 & 动态代理提取（`v1.7.11`–`v1.8.0`）**：内置零依赖 `src/proxy-tunnel.mjs` 与 `src/proxy-pool.mjs`，支持 `http://`、`https://`、`socks5://`/`socks5h://`/`socks://`、`socks4://`/`socks4a://`、`ip:port:user:pass` 及动态住宅隧道 `{session}` 占位符，兼容服务器环境变量（`MISTRAL_PROXY` / `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`）；支持 `proxies.txt` 多代理轮询与动态提取 API（文本/JSON），遇 CF 403/429/超时自动冷却切换 IP。
+- **账号库一键批量导出 & 服务器端导入（`v1.8.3`）**：支持在 `/panel` 一键导出完整 `accounts.json`（`GET /admin/accounts/export`），并在服务器端 `/panel` 选择 JSON 文件批量导入合并入池（`POST /admin/accounts/import`，最大 32 MB，导入前自动备份 `.before-import.bak` 并热重载）。
+- **长连接保活与海外服务器注册兼容（`v1.8.1`–`v1.8.2`）**：SSE 宽限保活同步下发合法 OpenAI 空增量 `delta: {}` chunk 重置 `pi-ai` / DeepSeek Harness 300 秒空闲超时；补齐肥猫猫登录态读信端点 `GET /mailboxes/temp/<id>/emails`，避免海外服务器被迫回退游客模式触发限流。
 - **Chrome TLS 指纹通道 & Cloudflare 手动过盾（`v1.6.2`–`v1.7.5`）**：内置 Python `curl_cffi` 6 档 Chrome TLS 轮换通道（`src/cf-tls-bridge.py`）与每账号独立 `cf_clearance` / `User-Agent` / `proxy` 绑定；支持 `/panel` 一键顺序打开本地浏览器手动过盾、自动提取 Cookie 同步全池，以及瞬时 CF 挑战自动退避重试。
 - **一键在线热更新 & 进度悬浮窗（`v1.7.0`–`v1.7.6`）**：控制台与 MCP 工具支持检查 GitHub Releases 最新版本并弹窗展示 Release Notes 与实时下载/解压进度条，更新时自动保留所有本地账号、卡池、Token 与 CF 凭据；已是最新版本时自动隐藏升级按钮。
 - **动态余额同步 & 异步查额（`v1.7.8`–`v1.7.10`）**：每次请求后后台节流查询并同步更新内存池与 `accounts.json`；`/panel` 每 15 秒自动刷新面板，大批量「查询实时余额」走后台异步任务 + 实时进度轮询避免 HTTP 超时 `Failed to fetch`。
@@ -48,7 +51,7 @@
 ### 1. 安装插件到 Magpie
 
 **方式 A（推荐）：从 GitHub Releases 下载成品包直接安装**
-1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-v1.7.10.zip`（扁平化根目录，Windows 直接解压即可）。
+1. 前往 [Releases](https://github.com/suimi8/mistral-toolbox/releases/latest) 下载 `magpie-provider-mistral-pool-v1.8.3.zip`（扁平化根目录，Windows 直接解压即可）。
 2. 解压后执行：
    ```sh
    magpie plugin add ./magpie-provider-mistral-pool
@@ -202,6 +205,8 @@ node magpie-plugin/src/local-fs-mcp.mjs --root D:\Downloads\Dia
 | `/admin/tokens` · `/admin/tokens/test` | `GET` / `POST` | 读写 `feimao_tokens.txt` 并探测 Token 与游客接口 |
 | `/admin/cards` | `GET` / `POST` | 读写 `cards.txt` 并统计可用未绑定卡数量 |
 | `/admin/register` · `/admin/register/:id` | `GET` / `POST` | 启动异步/同步注册或已有 Free 升级任务，轮询实时进度与日志 |
+| `/admin/accounts/export` · `/admin/accounts/import` | `GET` / `POST` | 一键导出账号库 JSON（支持下载/过滤）与批量导入合并入池（自动备份、最大 32 MB） |
+| `/admin/proxies` · `/admin/proxies/fetch` | `GET` / `POST` | 读写多代理池 `proxies.txt`、切换 `sticky/rotate` 调度模式与立即拉取动态代理 API |
 | `/admin/register/:id/stop` · `/admin/register/stop` | `POST` | 中止正在运行的批量注册任务（含跨进程状态清理） |
 | `/admin/balances/query` · `/admin/balances/query/status` | `GET` / `POST` | 同步或后台异步（`async: true`）联网查额及实时进度查询 |
 | `/admin/cf-clearance*` | `GET` / `POST` / `DELETE` | Cloudflare 手动过盾队列、凭据保存/清除与同步至全量账号 |
@@ -235,6 +240,8 @@ magpie-plugin/
 │   ├── balance.mjs           # 全量账号余额计算、并发实时 billing.budget 查询与安全清空零余额账号
 │   ├── mailbox.mjs           # 肥猫猫临时邮箱客户端（Token 轮询/健康检测 + 游客自动降级 + 耗尽判断）
 │   ├── registrar.mjs         # 纯协议并发注册（Kratos + 邮件验证 + 英国地址 + Stripe 3DS2 + 优惠码）
+│   ├── proxy-tunnel.mjs      # 零依赖通用代理隧道（HTTP/HTTPS/SOCKS5/SOCKS5h/SOCKS4/4a 与服务器环境变量）
+│   ├── proxy-pool.mjs        # 多代理 IP 池轮询、动态代理提取 API、{session} 展开与 CF/429 自动冷却摘除
 │   ├── cf-tls-bridge.py      # 持久化 curl_cffi Chrome 6 档 TLS 指纹通道（防 JA3/JA4 CF 拦截）
 │   ├── cf-manual.mjs         # 一键顺序手动过 Cloudflare 盾浏览器队列管理
 │   ├── updater.mjs           # GitHub Releases 在线检查更新、进度跟踪与保留用户数据热更新
