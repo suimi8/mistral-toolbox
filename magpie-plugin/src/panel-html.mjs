@@ -435,6 +435,9 @@ export function renderPanelHtml() {
           <button id="fltZero" type="button" onclick="setFilter('zero')">零余额</button>
         </div>
         <button id="btnQueryBal" class="btn-secondary" type="button" onclick="queryAllBalances()">查询全部余额</button>
+        <button id="btnExportAcc" class="btn-secondary" type="button" onclick="exportAccountsJson()">📤 导出 JSON</button>
+        <button id="btnImportAcc" class="btn-ok" type="button" onclick="triggerImportAccounts()">📥 批量导入 JSON</button>
+        <input id="accImportFile" type="file" accept=".json,application/json" style="display:none" onchange="handleImportAccountsFile(this)" />
         <button id="btnPruneZero" class="btn-danger" type="button" onclick="pruneZeroBalances()">清空零余额账号</button>
       </div>
     </h2>
@@ -760,6 +763,54 @@ async function pruneAllLow() {
   } finally {
     b1.disabled = false;
     b2.disabled = false;
+  }
+}
+
+function exportAccountsJson() {
+  const qs = urlKey ? ('&key=' + encodeURIComponent(urlKey)) : '';
+  window.location.href = '/admin/accounts/export?download=1' + qs;
+}
+
+function triggerImportAccounts() {
+  const inp = el('accImportFile');
+  if (!inp) return;
+  inp.value = '';
+  inp.click();
+}
+
+async function handleImportAccountsFile(inp) {
+  const file = inp?.files?.[0];
+  if (!file) return;
+  const toast = el('balStatusToast');
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const count = Array.isArray(parsed)
+      ? parsed.length
+      : (parsed && typeof parsed === 'object' ? Object.keys(parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : parsed).length : 0);
+    if (!count) {
+      alert('文件中未识别到可导入的账号记录');
+      return;
+    }
+    const overwrite = confirm(
+      '检测到 ' + count + ' 条账号记录，确认导入并合并入池？\\n\\n'
+      + '点击「确定」= 覆盖同邮箱旧记录（推荐用于更新最新 Cookie）\\n'
+      + '点击「取消」= 仅导入新邮箱，跳过已有账号'
+    );
+    toast.textContent = '正在导入 ' + count + ' 条账号并刷新号池...';
+    toast.style.color = 'var(--muted)';
+    const d = await api('/admin/accounts/import', {
+      method: 'POST',
+      body: JSON.stringify({ accounts: parsed, overwrite, onlyValid: true }),
+    });
+    toast.textContent = '导入完成：新增 ' + (d.imported || 0) + ' / 更新 ' + (d.updated || 0) + ' / 跳过 ' + (d.skipped || 0) + ' / 无效 ' + (d.invalid || 0) + '（当前共 ' + (d.totalAfter || 0) + ' 个，在线 ' + (d.inPool || 0) + '）';
+    toast.style.color = 'var(--ok)';
+    await refreshStatus();
+  } catch (e) {
+    toast.textContent = '导入账号失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  } finally {
+    inp.value = '';
   }
 }
 

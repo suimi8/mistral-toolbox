@@ -27,7 +27,7 @@ import {
 } from './mistral-api.mjs';
 import { batchRegister, upgradeExistingAccounts } from './registrar.mjs';
 import { loadTokensFile, saveTokensFile, testFeimaoTokens } from './mailbox.mjs';
-import { inspectCardPool, saveCardsFile, loadAccountsFile } from './account-store.mjs';
+import { inspectCardPool, saveCardsFile, loadAccountsFile, writeAccountsAtomic } from './account-store.mjs';
 import {
   computeAccountBalance,
   DEFAULT_LOW_BALANCE_THRESHOLD,
@@ -1784,6 +1784,38 @@ export function createPoolEngine(options = {}) {
     if (method === 'GET' && path === '/admin/accounts') {
       return jsonRes(200, accountsSummary());
     }
+    if (method === 'GET' && path === '/admin/accounts/export') {
+      const validOnly = searchParams?.get('validOnly') === '1' || searchParams?.get('validOnly') === 'true';
+      const proOnly = searchParams?.get('proOnly') === '1' || searchParams?.get('proOnly') === 'true';
+      const download = searchParams?.get('download') === '1' || searchParams?.get('download') === 'true';
+      const exported = exportAccounts({ validOnly, proOnly });
+      const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      return {
+        status: 200,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          ...(download ? { 'content-disposition': `attachment; filename="mistral-accounts-${ts}.json"` } : {}),
+        },
+        bodyText: JSON.stringify(exported, null, 2),
+      };
+    }
+    if (method === 'POST' && path === '/admin/accounts/import') {
+      let body = {};
+      try { body = await readJsonBody(); } catch {
+        return jsonRes(400, { error: { message: '导入内容不是合法 JSON', type: 'invalid_request_error' } });
+      }
+      try {
+        const res = importAccounts({
+          accounts: body?.accounts ?? (typeof body === 'object' && body && !('content' in body) && !('accounts' in body) ? body : null),
+          content: typeof body?.content === 'string' ? body.content : null,
+          overwrite: body?.overwrite === true,
+          onlyValid: body?.onlyValid !== false,
+        });
+        return jsonRes(200, { ok: true, ...res });
+      } catch (e) {
+        return jsonRes(400, { error: { message: e.message || String(e), type: 'account_import_error' } });
+      }
+    }
     if (method === 'GET' && path === '/admin/balances') {
       const data = await queryBalances({ live: false });
       return jsonRes(200, { ok: true, ...data });
@@ -2504,6 +2536,112 @@ export function createPoolEngine(options = {}) {
       reloadPool('低额度检查');
     }
     return res;
+  }
+
+  function exportAccounts({ validOnly = false, proOnly = false } = {}) {
+    const hasDisk = Boolean(accountsFile && existsSync(accountsFile));
+    const source = hasDisk ? loadAccountsFile(accountsFile) : buildInMemoryAccountsMap();
+    const out = {};
+    for (const [email, rec] of Object.entries(source || {})) {
+      if (!rec || typeof rec !== 'object') continue;
+      if (validOnly && rec.valid === false) continue;
+      if (proOnly && rec.pro !== true) continue;
+      out[email] = rec;
+    }
+    return out;
+  }
+
+  function importAccounts({ accounts = null, content = null, overwrite = false, onlyValid = true } = {}) {
+    let raw = accounts;
+    if (raw == null && typeof content === 'string' && content.trim()) {
+      raw = JSON.parse(content);
+    }
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.accounts && typeof raw.accounts === 'object') {
+      raw = raw.accounts;
+    }
+    if (!raw || typeof raw !== 'object') {
+      throw new Error('缺少可导入的 accounts JSON 对象或数组');
+    }
+
+    const entries = [];
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (!item || typeof item !== 'object') continue;
+        const email = String(item.email || '').trim();
+        if (email) entries.push([email, item]);
+      }
+    } else {
+      for (const [k, item] of Object.entries(raw)) {
+        if (!item || typeof item !== 'object') continue;
+        const email = String(item.email || k || '').trim();
+        if (email) entries.push([email, { ...item, email }]);
+      }
+    }
+
+    const targetFile = accountsFile || (baseDir ? join(baseDir, 'accounts.json') : null);
+    const existing = targetFile && existsSync(targetFile)
+      ? loadAccountsFile(targetFile)
+      : buildInMemoryAccountsMap();
+    const merged = { ...existing };
+
+    let imported = 0;
+    let updated = 0;
+    let skipped = 0;
+    let invalid = 0;
+
+    for (const [email, rec0] of entries) {
+      const rec = { ...rec0, email };
+      if (!rec.session && typeof rec.cookie === 'string' && rec.cookie.trim()) {
+        const cookiesObj = {};
+        for (const part of rec.cookie.split(';')) {
+          const idx = part.indexOf('=');
+          if (idx > 0) {
+            const k = part.slice(0, idx).trim();
+            const v = part.slice(idx + 1).trim();
+            if (k && v) cookiesObj[k] = v;
+          }
+        }
+        if (Object.keys(cookiesObj).length) {
+          rec.session = { cookies: cookiesObj, saved_at: new Date().toISOString() };
+        }
+      }
+      const ck = cookieOf(rec);
+      if (!ck || (onlyValid && rec.valid === false)) {
+        invalid++;
+        continue;
+      }
+      rec.valid = rec.valid !== false;
+      rec.in_pool = rec.in_pool !== false;
+      if (!merged[email]) {
+        merged[email] = rec;
+        imported++;
+      } else if (overwrite || merged[email].valid === false) {
+        merged[email] = { ...merged[email], ...rec, updated_at: new Date().toISOString() };
+        updated++;
+      } else {
+        skipped++;
+      }
+    }
+
+    if (targetFile) {
+      if (existsSync(targetFile) && (imported > 0 || updated > 0)) {
+        try { writeFileSync(`${targetFile}.before-import.bak`, readFileSync(targetFile)); } catch {}
+      }
+      writeAccountsAtomic(targetFile, merged);
+      reloadPool('批量导入账号');
+    } else {
+      allAccounts = merged;
+      setStaticAccounts(Object.values(merged).map((r) => ({ email: r.email, cookie: cookieOf(r), pro: r.pro === true })));
+    }
+
+    return {
+      imported,
+      updated,
+      skipped,
+      invalid,
+      totalAfter: Object.keys(merged).length,
+      inPool: pool.length,
+    };
   }
 
   function deleteAccounts(emails, { dryRun = false, backup = true } = {}) {
