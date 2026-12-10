@@ -324,6 +324,10 @@ export function renderPanelHtml() {
         <strong>以邮箱创建不出来停止（持续注册直到肥猫猫 Token 与游客额度都无法再建新邮箱）</strong>
       </label>
       <label class="checkline">
+        <input type="checkbox" id="reuseTokenMailboxes" checked />
+        <strong>优先复用肥猫 Token 已有未注册邮箱</strong>（不浪费新建额度）
+      </label>
+      <label class="checkline">
         <input type="checkbox" id="forceGuest" />
         强制只用肥猫游客邮箱（跳过 Token）
       </label>
@@ -331,6 +335,7 @@ export function renderPanelHtml() {
     <div class="row">
       <button type="button" class="btn-primary" id="btnStartReg" onclick="startReg()">开始自动注册</button>
       <button type="button" class="btn-danger" id="btnStopReg" onclick="stopReg()">停止注册</button>
+      <button type="button" class="btn-secondary" id="btnScanMailboxes" onclick="scanUnregisteredMailboxes()">🔍 扫描肥猫未注册邮箱</button>
       <button type="button" onclick="upgradeFree()" id="btnUpgradeFree" title="使用卡池把现有 Free 账号批量升级 Pro">把现有 Free 账号升 Pro</button>
       <span id="jobCounters" class="muted"></span>
     </div>
@@ -1023,6 +1028,33 @@ function beginPolling(id) {
   pollJob();
 }
 
+async function scanUnregisteredMailboxes() {
+  const btn = el('btnScanMailboxes');
+  const toast = el('jobStopReason');
+  btn.disabled = true;
+  toast.textContent = '正在扫描肥猫猫 Token 下全部邮箱...';
+  toast.style.color = 'var(--muted)';
+  try {
+    await api('/admin/tokens', { method: 'POST', body: JSON.stringify({ content: el('tokensText').value }) });
+    const d = await api('/admin/tokens/mailboxes');
+    if (d.tokenCount === 0) {
+      toast.textContent = '尚未填写肥猫猫 Token，无法扫描已有邮箱';
+      toast.style.color = 'var(--warn)';
+    } else {
+      toast.textContent = '扫描完成：Token 下共 ' + d.totalMailboxes + ' 个邮箱（已入库 ' + d.alreadyRegisteredCount + ' 个），发现 ' + d.unregisteredCount + ' 个未注册邮箱可直接复用！';
+      toast.style.color = 'var(--ok)';
+      if (d.unregisteredCount > 0 && el('reuseTokenMailboxes')) {
+        el('reuseTokenMailboxes').checked = true;
+      }
+    }
+  } catch (e) {
+    toast.textContent = '扫描失败: ' + e.message;
+    toast.style.color = 'var(--err)';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function startReg() {
   try {
     // 若用户刚编辑了 Token/卡池但忘了点保存，自动同步写入
@@ -1038,6 +1070,7 @@ async function startReg() {
       concurrency: Number(el('regConc').value) || 2,
       proxy: el('regProxy').value.trim() || null,
       promoCode: el('regPromo').value.trim() || 'MISTRALVIBE',
+      reuseTokenMailboxes: el('reuseTokenMailboxes').checked,
       forceGuest: el('forceGuest').checked,
     };
     el('jobLogs').textContent = '正在启动注册任务...';

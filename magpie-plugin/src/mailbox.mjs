@@ -187,6 +187,9 @@ export function createMailboxClient(options = {}) {
   let rrCursor = 0;
   let emailVariantIdx = 0;
   let tokenReadBroken = false;
+  let reuseQueue = Array.isArray(options.reuseMailboxes) ? [...options.reuseMailboxes] : [];
+  let reuseOnly = options.reuseOnly === true;
+  let reuseReadVerified = false;
   let visitorId = options.visitorId || randomBytes(32).toString('hex');
 
   const stateOf = (t) => {
@@ -418,7 +421,110 @@ export function createMailboxClient(options = {}) {
     return false;
   }
 
+  async function listExistingTokenMailboxes({ excludeEmails = null, maxPages = 50, pageSize = 100, log = null } = {}) {
+    const tokens = loadTokens();
+    const excludeSet = new Set();
+    if (excludeEmails) {
+      for (const e of excludeEmails) {
+        const s = String(e || '').trim().toLowerCase();
+        if (s) excludeSet.add(s);
+      }
+    }
+    const seen = new Set();
+    const allList = [];
+    const unregistered = [];
+    const now = Date.now();
+    for (const tok of tokens) {
+      let page = 1;
+      let totalPages = 1;
+      while (page <= totalPages && page <= maxPages) {
+        let r;
+        try {
+          r = await mbFetch('GET', `/mailboxes/?page=${page}&page_size=${pageSize}`, { auth: tok });
+        } catch (e) {
+          log?.('MAIL', `肥猫猫[token ${maskToken(tok)}] 拉取邮箱列表失败: ${e.message}`);
+          break;
+        }
+        const j = await jsonOf(r);
+        if (!r.ok || !j || (j.code !== 0 && j.code !== undefined)) {
+          log?.('MAIL', `肥猫猫[token ${maskToken(tok)}] 拉取邮箱列表异常 (HTTP ${r.status}): ${apiError(j)}`);
+          break;
+        }
+        const data = j.data || j;
+        const items = Array.isArray(data.mailboxes)
+          ? data.mailboxes
+          : (Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []));
+        const pg = data.pagination || {};
+        if (Number(pg.total_pages) > 0) totalPages = Number(pg.total_pages);
+        else if (items.length < pageSize) totalPages = page;
+        if (!items.length) break;
+
+        for (const item of items) {
+          const id = item?.id ?? item?.mailbox_id ?? null;
+          const email = String(item?.email || item?.email_address || item?.address || '').trim();
+          if (!id || !email) continue;
+          const lower = email.toLowerCase();
+          if (seen.has(lower)) continue;
+          seen.add(lower);
+          const exp = Number(item?.expires_at || 0);
+          if (exp > 0 && (exp > 1e12 ? exp : exp * 1000) < now) continue;
+          const mb = {
+            id,
+            email,
+            token: item?.claim_token || null,
+            mode: 'token',
+            authToken: tok,
+            mailboxType: item?.mailbox_type || 'system',
+            reused: true,
+          };
+          allList.push(mb);
+          if (!excludeSet.has(lower)) {
+            unregistered.push(mb);
+          }
+        }
+        page++;
+      }
+    }
+    return {
+      ok: true,
+      tokenCount: tokens.length,
+      totalMailboxes: allList.length,
+      unregisteredCount: unregistered.length,
+      alreadyRegisteredCount: allList.length - unregistered.length,
+      mailboxes: unregistered,
+    };
+  }
+
+  function setReuseQueue(list = [], { only = false } = {}) {
+    reuseQueue = Array.isArray(list) ? [...list] : [];
+    reuseOnly = only === true;
+    reuseReadVerified = false;
+    return reuseQueue.length;
+  }
+
   async function createMailboxDetailed(log) {
+    if (!forceGuest && !tokenReadBroken && reuseQueue.length > 0) {
+      while (reuseQueue.length > 0) {
+        const mb = reuseQueue.shift();
+        if (!mb || !mb.id || !mb.email) continue;
+        if (!reuseReadVerified) {
+          const okRead = await probeTokenRead(mb);
+          if (!okRead) {
+            tokenReadBroken = true;
+            log?.('MAIL', '账号态读信端点不可用，停止复用已有邮箱并切换游客临时邮箱');
+            break;
+          }
+          reuseReadVerified = true;
+        }
+        log?.('MAIL', `肥猫猫[复用未注册邮箱]: ${mb.email}（id=${mb.id}，剩余待复用 ${reuseQueue.length} 个）`);
+        return { ok: true, mailbox: mb, exhausted: false, reason: '' };
+      }
+      if (reuseOnly && !tokenReadBroken) {
+        return { ok: false, mailbox: null, exhausted: true, reason: '肥猫 Token 下所有未注册邮箱已处理完毕' };
+      }
+    } else if (reuseOnly && !forceGuest && !tokenReadBroken) {
+      return { ok: false, mailbox: null, exhausted: true, reason: '肥猫 Token 下无更多未注册邮箱可复用' };
+    }
     if (forceGuest || tokenReadBroken) {
       log?.('MAIL', tokenReadBroken ? '账号态读信不可用 → 直接使用游客临时邮箱' : '强制游客模式 → 直接创建游客临时邮箱');
       return await guestCreateDetailed(log);
@@ -460,9 +566,21 @@ export function createMailboxClient(options = {}) {
           .sort((a, b) => receivedAtMs(b) - receivedAtMs(a));
         const codes = [];
         for (const e of scored) {
-          const code = e.verification_code
+          let code = e.verification_code
             || e.verificationCode
-            || extractCodeFromHtml(e.content_html || e.contentHtml || e.content_text || e.content || '');
+            || extractCodeFromHtml(e.content_html || e.contentHtml || e.content_text || e.content || e.text_preview || e.preview || e.snippet || e.subject || '');
+          if (!code && mailbox.mode === 'token' && e.id) {
+            try {
+              const dr = await mbFetch('GET', `/unified-emails/emails/${encodeURIComponent(e.id)}?type=${encodeURIComponent(mailbox.mailboxType || 'system')}`, { auth: mailbox.authToken });
+              const dj = await jsonOf(dr);
+              const detail = dj?.data?.email || dj?.data || dj;
+              if (detail) {
+                code = detail.verification_code
+                  || detail.verificationCode
+                  || extractCodeFromHtml(detail.content_html || detail.contentHtml || detail.content_text || detail.content || detail.body || '');
+              }
+            } catch {}
+          }
           if (code && !codes.includes(code)) {
             log?.('MAIL', `自动获取验证码: ${code}（${e.from_addr || e.from || ''}）`);
             codes.push(code);
@@ -477,5 +595,5 @@ export function createMailboxClient(options = {}) {
     return [];
   }
 
-  return { createMailbox, createMailboxDetailed, listEmails, latestMailReceivedAt, waitForVerificationCodes };
+  return { createMailbox, createMailboxDetailed, listEmails, listExistingTokenMailboxes, setReuseQueue, latestMailReceivedAt, waitForVerificationCodes };
 }

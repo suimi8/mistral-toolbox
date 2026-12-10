@@ -770,6 +770,8 @@ export async function registerAndEnroll({
   skipRedeem = false,
   enrollFreeOnUpgradeFailure = true,
   dryRun = false,
+  reuseTokenMailboxes = false,
+  reuseOnly = false,
   mailClient = null,
   fetchFn = null,
   inspectFn = null,
@@ -958,6 +960,8 @@ export async function batchRegister({
   skipRedeem = false,
   allowFreeFallback = true,
   dryRun = false,
+  reuseTokenMailboxes = false,
+  reuseOnly = false,
   mailClient = null,
   fetchFn = null,
   inspectFn = null,
@@ -992,6 +996,22 @@ export async function batchRegister({
   }
 
   const sharedMc = mailClient || createMailboxClient({ tokensFile, stateFile, inlineTokens, replaceTokens, forceGuest, fetchFn });
+  if ((reuseTokenMailboxes || reuseOnly) && !forceGuest && !dryRun && typeof sharedMc.listExistingTokenMailboxes === 'function') {
+    const existingAcc = loadAccountsFile(accPath);
+    const excludeEmails = Object.entries(existingAcc || {})
+      .filter(([, r]) => r && r.valid !== false)
+      .map(([e]) => e);
+    const scan = await sharedMc.listExistingTokenMailboxes({ excludeEmails, log });
+    if (scan.unregisteredCount > 0) {
+      sharedMc.setReuseQueue(scan.mailboxes, { only: reuseOnly === true });
+      log?.('MAIL', `肥猫猫 Token 共扫描到 ${scan.totalMailboxes} 个邮箱（已注册 ${scan.alreadyRegisteredCount} 个），将优先复用 ${scan.unregisteredCount} 个未注册邮箱`);
+    } else if (reuseOnly) {
+      sharedMc.setReuseQueue([], { only: true });
+      log?.('MAIL', `肥猫猫 Token 下共 ${scan.totalMailboxes} 个邮箱，均已注册或过期，无可复用未注册邮箱`);
+    } else {
+      log?.('MAIL', `肥猫猫 Token 下暂无未注册的已有邮箱（共 ${scan.totalMailboxes} 个），将创建新邮箱注册`);
+    }
+  }
   const t0 = Date.now();
   let doneList = [];
   let stopReason = null;

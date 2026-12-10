@@ -26,7 +26,7 @@ import {
   getTlsBridgeStatus,
 } from './mistral-api.mjs';
 import { batchRegister, upgradeExistingAccounts } from './registrar.mjs';
-import { loadTokensFile, saveTokensFile, testFeimaoTokens } from './mailbox.mjs';
+import { createMailboxClient, loadTokensFile, saveTokensFile, testFeimaoTokens } from './mailbox.mjs';
 import { inspectCardPool, saveCardsFile, loadAccountsFile, writeAccountsAtomic } from './account-store.mjs';
 import {
   computeAccountBalance,
@@ -2153,6 +2153,23 @@ export function createPoolEngine(options = {}) {
       const probe = await probeTokens({ content: body?.content ?? body?.tokens ?? null, checkGuest: body?.checkGuest === true });
       return jsonRes(200, { ok: true, ...probe });
     }
+    if (method === 'GET' && path === '/admin/tokens/mailboxes') {
+      const f = resolve(tokensFile || 'feimao_tokens.txt');
+      const mc = createMailboxClient({ tokensFile: f, fetchFn: regDefaults.fetchFn || null });
+      const existingAcc = accountsFile && existsSync(accountsFile) ? loadAccountsFile(accountsFile) : allAccounts;
+      const excludeEmails = Object.entries(existingAcc || {})
+        .filter(([, r]) => r && r.valid !== false)
+        .map(([e]) => e);
+      const scan = await mc.listExistingTokenMailboxes({ excludeEmails });
+      return jsonRes(200, {
+        ok: true,
+        tokenCount: scan.tokenCount,
+        totalMailboxes: scan.totalMailboxes,
+        alreadyRegisteredCount: scan.alreadyRegisteredCount,
+        unregisteredCount: scan.unregisteredCount,
+        sampleEmails: scan.mailboxes.slice(0, 20).map((m) => m.email),
+      });
+    }
     if (method === 'GET' && path === '/admin/cards') {
       return jsonRes(200, getCardsInfo());
     }
@@ -2946,6 +2963,8 @@ export function createPoolEngine(options = {}) {
             untilMailboxExhausted,
             maxCount,
             mode,
+            reuseTokenMailboxes: params.reuseTokenMailboxes === true,
+            reuseOnly: params.reuseOnly === true,
             allowFreeFallback: params.allowFreeFallback !== false,
             onProgress: (p) => {
               job.completed = p.completed;
