@@ -303,12 +303,26 @@ function extractCodeFromHtml(html) {
     || (text.match(/\d{6}/g) || [])[0] || null;
 }
 
-// 获取邮件验证码：列表字段名（verification_code）或兜底抽取
-async function emailCode(e) {
+// 获取邮件验证码：列表字段名（verification_code）或正文详情兜底抽取
+async function emailCode(e, mb = null) {
   if (e.verification_code) return e.verification_code;
   if (e.verificationCode) return e.verificationCode;
-  const html = e.content_html || e.contentHtml || e.content_text || e.content || '';
-  return extractCodeFromHtml(html);
+  const html = e.content_html || e.contentHtml || e.content_text || e.content || e.text_preview || e.preview || '';
+  const direct = extractCodeFromHtml(html);
+  if (direct) return direct;
+  if (mb && mb.mode === 'token' && e.id) {
+    try {
+      const r = await mbFetch('GET', `/unified-emails/emails/${encodeURIComponent(e.id)}?type=${encodeURIComponent(mb.mailboxType || 'system')}`, { auth: mb.authToken });
+      const j = await jsonOf(r);
+      const detail = j && (j.data?.email || j.data || j);
+      if (detail) {
+        return detail.verification_code
+          || detail.verificationCode
+          || extractCodeFromHtml(detail.content_html || detail.contentHtml || detail.content_text || detail.content || detail.body || '');
+      }
+    } catch { /* ignore */ }
+  }
+  return null;
 }
 
 /** 邮件接收时间（毫秒）：优先 received_at_ms，其次 received_at/created_at 等 ISO/秒级字段 */
@@ -349,7 +363,7 @@ export async function waitForVerificationCodes({ mailbox, timeoutMs = 60000, aft
         .sort((a, b) => receivedAtMs(b) - receivedAtMs(a)); // 最新邮件优先
       const codes = [];
       for (const e of scored) {
-        const code = await emailCode(e);
+        const code = await emailCode(e, mb);
         if (code && !codes.includes(code)) {
           log && log('MAIL', `自动获取验证码: ${code}（${e.from_addr || e.from || ''} — ${e.subject || ''}）`);
           codes.push(code);
