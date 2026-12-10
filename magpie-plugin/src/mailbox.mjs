@@ -12,7 +12,8 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const FETCH_TIMEOUT_MS = 60000;
 
 const EMAIL_VARIANTS = [
-  { path: (mb) => `/mailboxes/${mb.id}/emails`, label: 'GET /mailboxes/<id>/emails' },
+  { path: (mb) => `/mailboxes/temp/${encodeURIComponent(mb.id)}/emails`, label: 'GET /mailboxes/temp/<id>/emails' },
+  { path: (mb) => `/mailboxes/${encodeURIComponent(mb.id)}/emails`, label: 'GET /mailboxes/<id>/emails' },
   { path: (mb) => `/emails/?mailbox_id=${encodeURIComponent(mb.id)}`, label: 'GET /emails/?mailbox_id=' },
   { path: (mb) => `/emails/?mailbox_email=${encodeURIComponent(mb.email)}`, label: 'GET /emails/?mailbox_email=' },
 ];

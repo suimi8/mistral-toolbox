@@ -205,7 +205,8 @@ async function tokenCreate(log) {
 
 // token 模式收信候选端点（按顺序尝试，记住可用的那个）
 const EMAIL_VARIANTS = [
-  { path: (mb) => `/mailboxes/${mb.id}/emails`, label: 'GET /mailboxes/<id>/emails' },
+  { path: (mb) => `/mailboxes/temp/${encodeURIComponent(mb.id)}/emails`, label: 'GET /mailboxes/temp/<id>/emails' },
+  { path: (mb) => `/mailboxes/${encodeURIComponent(mb.id)}/emails`, label: 'GET /mailboxes/<id>/emails' },
   { path: (mb) => `/emails/?mailbox_id=${encodeURIComponent(mb.id)}`, label: 'GET /emails/?mailbox_id=' },
   { path: (mb) => `/emails/?mailbox_email=${encodeURIComponent(mb.email)}`, label: 'GET /emails/?mailbox_email=' },
 ];
