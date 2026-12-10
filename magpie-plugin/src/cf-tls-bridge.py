@@ -117,7 +117,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         timeout_sec = float(payload.get("timeoutSec") or 180)
         proxies = {"http": proxy, "https": proxy} if proxy else None
 
-        cookie_str = str(req_headers.get("cookie") or "")
+        cookie_str = str(payload.get("sessionKey") or req_headers.get("cookie") or "")
         sess = _get_session(cookie_str, proxy, reset=bool(payload.get("resetSession")))
         if not getattr(sess, "_warmed", False):
             sess._warmed = True
@@ -148,10 +148,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
             )
             hdrs_dict = {str(k).lower(): str(v) for k, v in up_resp.headers.items()}
             hdrs_b64 = base64.b64encode(json.dumps(hdrs_dict).encode("utf-8")).decode("ascii")
+            try:
+                sc_list = list(up_resp.headers.get_list("set-cookie"))
+            except Exception:
+                sc_one = up_resp.headers.get("set-cookie")
+                sc_list = [sc_one] if sc_one else []
+            sc_b64 = base64.b64encode(json.dumps(sc_list).encode("utf-8")).decode("ascii")
 
             self.send_response(200)
             self.send_header("X-Upstream-Status", str(up_resp.status_code))
             self.send_header("X-Upstream-Headers", hdrs_b64)
+            self.send_header("X-Upstream-Set-Cookies", sc_b64)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Connection", "close")
             self.end_headers()

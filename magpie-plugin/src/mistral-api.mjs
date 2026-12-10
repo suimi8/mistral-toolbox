@@ -268,6 +268,97 @@ export function getTlsBridgeStatus() {
   };
 }
 
+/** 供注册/登录模块复用的 Chrome TLS 单次 HTTP 请求（保留全部 Set-Cookie；无 curl_cffi 时返回 null） */
+export async function bridgeHttpRequest(method, url, { headers = {}, body = undefined, proxy = null, timeoutMs = 45000, signal = null, sessionKey = '' } = {}) {
+  const bridgePort = await ensureTlsBridge();
+  if (!bridgePort) return null;
+  const normProxy = proxy ? normalizeProxyUrl(proxy) : null;
+  const payload = JSON.stringify({
+    url,
+    method,
+    headers,
+    body: body === undefined || body === null ? null : String(body),
+    proxy: normProxy,
+    timeoutSec: Math.max(5, Math.ceil(timeoutMs / 1000)),
+    sessionKey: sessionKey || '',
+  });
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port: bridgePort,
+      path: '/request',
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+      },
+      timeout: timeoutMs + 5000,
+    }, (res) => {
+      const upStatus = parseInt(String(res.headers['x-upstream-status'] || '0'), 10);
+      let upHeadersObj = {};
+      let setCookies = [];
+      try {
+        const hb = res.headers['x-upstream-headers'];
+        if (hb) upHeadersObj = JSON.parse(Buffer.from(String(hb), 'base64').toString('utf8'));
+      } catch {}
+      try {
+        const sb = res.headers['x-upstream-set-cookies'];
+        if (sb) setCookies = JSON.parse(Buffer.from(String(sb), 'base64').toString('utf8'));
+      } catch {}
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        const textBody = Buffer.concat(chunks).toString('utf8');
+        if (upStatus <= 0) {
+          reject(new Error(`Chrome TLS 通道请求失败: ${textBody.slice(0, 200)}`));
+          return;
+        }
+        const hdrs = new Headers();
+        for (const [k, v] of Object.entries(upHeadersObj)) {
+          if (k.toLowerCase() === 'set-cookie' || v == null) continue;
+          hdrs.set(k, String(v));
+        }
+        resolve({
+          status: upStatus,
+          ok: upStatus >= 200 && upStatus < 300,
+          headers: hdrs,
+          getSetCookies: () => Array.isArray(setCookies) ? setCookies : [],
+          text: async () => textBody,
+        });
+      });
+    });
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      try { req.destroy(); } catch {}
+      reject(new Error('已取消'));
+    };
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    req.on('timeout', () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      try { req.destroy(); } catch {}
+      reject(new Error(`请求超时 (${timeoutMs}ms)`));
+    });
+    req.on('error', (e) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      reject(e);
+    });
+    req.write(payload);
+    req.end();
+  });
+}
+
 async function ensureTlsBridge() {
   if (process.env.MISTRAL_DISABLE_CURL_CFFI === '1' || tlsBridgeDisabled) return null;
   if (tlsBridgePort && tlsBridgeProc && !tlsBridgeProc.killed) return tlsBridgePort;

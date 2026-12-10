@@ -18,7 +18,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { loadAccountsFile, loadCardPool, parseCardLine, upsertAccountRecord } from './account-store.mjs';
 import { createMailboxClient } from './mailbox.mjs';
-import { fetchBudget, fetchSession, getCfClearance } from './mistral-api.mjs';
+import { bridgeHttpRequest, fetchBudget, fetchSession, getCfClearance } from './mistral-api.mjs';
 import { openProxyTunnel } from './proxy-tunnel.mjs';
 
 export const DEFAULT_PROMO_CODE = 'MISTRALVIBE';
@@ -189,6 +189,7 @@ function proxyHttpsRequest(method, urlStr, { headers, body, proxy, timeoutMs = 4
 /** 创建带独立 Cookie Jar 与代理支持的状态会话 */
 export function createSessionHttp({ cookies = null, proxy = null, fetchFn = null, timeoutMs = 45000, signal = null } = {}) {
   const jar = new Map();
+  const bridgeSessionKey = `reg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   if (cookies && typeof cookies === 'object') {
     for (const [k, v] of Object.entries(cookies)) if (k && v) jar.set(k, v);
   }
@@ -226,6 +227,20 @@ export function createSessionHttp({ cookies = null, proxy = null, fetchFn = null
     const useProxy = !fetchFn && proxy && (forceProxy || PROXY_HOST_RE.test(u.hostname));
 
     return await withRetry(async () => {
+      if (!fetchFn && /(^|\.)mistral\.ai$/i.test(u.hostname)) {
+        const bridged = await bridgeHttpRequest(method, url, {
+          headers: h,
+          body: body === undefined ? undefined : String(body),
+          proxy: useProxy ? proxy : null,
+          timeoutMs,
+          signal,
+          sessionKey: bridgeSessionKey,
+        });
+        if (bridged) {
+          absorbSetCookies(bridged.getSetCookies());
+          return bridged;
+        }
+      }
       if (useProxy) {
         const res = await proxyHttpsRequest(method, url, { headers: h, body: body === undefined ? undefined : String(body), proxy, timeoutMs, signal });
         absorbSetCookies(res.getSetCookies());
@@ -810,6 +825,7 @@ export async function registerAndEnroll({
     authOrigin, chatOrigin, initialWaitMs, verifyTimeoutMs, signal, log,
   });
   if (!reg.ok) {
+    log?.('REG', `${reg.email || '新账号'} 注册失败: ${reg.error}`);
     return {
       ok: false,
       enrolled: false,
