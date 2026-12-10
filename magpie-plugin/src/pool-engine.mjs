@@ -100,13 +100,62 @@ export function normalizeCookieInput(raw) {
   return s;
 }
 
-export function convKey(messages, explicit) {
-  if (explicit) return String(explicit);
-  const firstUser = messages.find((m) => m?.role === 'user');
-  const txt = typeof firstUser?.content === 'string'
+export function convKey(messages, explicit, { model = '' } = {}) {
+  if (explicit) return `explicit:${String(explicit)}`;
+  const sysParts = [];
+  for (const m of messages || []) {
+    if (m?.role === 'system' || m?.role === 'developer') {
+      const t = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+      if (t) sysParts.push(t);
+    }
+  }
+  const firstUser = (messages || []).find((m) => m?.role === 'user');
+  const userTxt = typeof firstUser?.content === 'string'
     ? firstUser.content
     : JSON.stringify(firstUser?.content ?? '');
-  return createHash('sha1').update(txt).digest('hex');
+  const payload = `${String(model || '')}\n<<<SYS>>>\n${sysParts.join('\n')}\n<<<USR>>>\n${userTxt}`;
+  return createHash('sha1').update(payload).digest('hex');
+}
+
+function normalizeSigText(s) {
+  return String(s || '')
+    .replace(/```(?:tool_calls|json)[\s\S]*?```/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
+}
+
+function firstAssistantInfoFromMessages(messages) {
+  const firstAsst = (messages || []).find((m) => m?.role === 'assistant');
+  if (!firstAsst) return null;
+  const textPrefix = normalizeSigText(contentToText(firstAsst.content));
+  const toolNames = Array.isArray(firstAsst.tool_calls)
+    ? firstAsst.tool_calls.map((c) => String(c?.function?.name || c?.name || '').trim()).filter(Boolean).join(',')
+    : (firstAsst.function_call?.name ? String(firstAsst.function_call.name).trim() : '');
+  return { textPrefix, toolNames };
+}
+
+function assistantInfoFromReply(text, nativeCalls = []) {
+  const textPrefix = normalizeSigText(text);
+  const names = [];
+  if (Array.isArray(nativeCalls)) {
+    for (const c of nativeCalls) {
+      const n = String(c?.name || c?.function?.name || '').trim();
+      if (n) names.push(n);
+    }
+  }
+  if (!names.length && text) {
+    try {
+      const parsed = extractToolCalls(String(text));
+      if (Array.isArray(parsed?.calls)) {
+        for (const c of parsed.calls) {
+          const n = String(c?.function?.name || c?.name || '').trim();
+          if (n) names.push(n);
+        }
+      }
+    } catch {}
+  }
+  return { textPrefix, toolNames: names.join(',') };
 }
 
 /** 单轮首问判断：无历史 assistant/tool 且无显式 conversationId 时，不复用旧对话缓存（避免“你好”等撞车重放） */
@@ -1242,6 +1291,69 @@ export function createPoolEngine(options = {}) {
     });
   }
 
+  function getConvBucket(key) {
+    const v = conversations.get(key);
+    if (!v) return [];
+    return Array.isArray(v) ? v : [{ conv: v, textPrefix: '', toolNames: '', sentMsgCount: 0, updatedAt: Date.now() }];
+  }
+
+  function findMatchedConv(key, messages, explicitConvId) {
+    const bucket = getConvBucket(key);
+    if (!bucket.length) return null;
+    if (explicitConvId) {
+      return bucket[bucket.length - 1]?.conv || null;
+    }
+    const msgInfo = firstAssistantInfoFromMessages(messages);
+    if (!msgInfo) return null;
+    // 从最新到最旧匹配，仅当首轮 assistant 指纹一致且消息数单调递增时才允许复用
+    for (let i = bucket.length - 1; i >= 0; i--) {
+      const entry = bucket[i];
+      if (!entry?.conv) continue;
+      if (entry.sentMsgCount > messages.length) continue;
+      const textMatch = Boolean(
+        entry.textPrefix && msgInfo.textPrefix
+        && (entry.textPrefix === msgInfo.textPrefix
+          || (entry.textPrefix.length >= 16 && msgInfo.textPrefix.startsWith(entry.textPrefix))
+          || (msgInfo.textPrefix.length >= 16 && entry.textPrefix.startsWith(msgInfo.textPrefix)))
+      );
+      const toolMatch = Boolean(entry.toolNames && msgInfo.toolNames && entry.toolNames === msgInfo.toolNames);
+      if (textMatch || toolMatch) {
+        return entry.conv;
+      }
+    }
+    return null;
+  }
+
+  function saveConvEntry(key, convObj, messages, replyText, nativeCalls) {
+    const bucket = getConvBucket(key);
+    const existingIdx = bucket.findIndex((e) => e?.conv?.chatId && e.conv.chatId === convObj.chatId);
+    const msgInfo = firstAssistantInfoFromMessages(messages);
+    const replyInfo = assistantInfoFromReply(replyText, nativeCalls);
+    const prev = existingIdx >= 0 ? bucket[existingIdx] : null;
+    const entry = {
+      conv: convObj,
+      textPrefix: prev?.textPrefix || msgInfo?.textPrefix || replyInfo.textPrefix || '',
+      toolNames: prev?.toolNames || msgInfo?.toolNames || replyInfo.toolNames || '',
+      sentMsgCount: messages.length,
+      updatedAt: Date.now(),
+    };
+    if (existingIdx >= 0) bucket.splice(existingIdx, 1);
+    bucket.push(entry);
+    while (bucket.length > 16) bucket.shift();
+    conversations.set(key, bucket);
+    if (conversations.size > 500) {
+      const oldestKey = conversations.keys().next().value;
+      if (oldestKey && oldestKey !== key) conversations.delete(oldestKey);
+    }
+  }
+
+  function removeConvEntry(key, convObj) {
+    if (!convObj) return;
+    const bucket = getConvBucket(key).filter((e) => e?.conv !== convObj && (!convObj.chatId || e?.conv?.chatId !== convObj.chatId));
+    if (bucket.length) conversations.set(key, bucket);
+    else conversations.delete(key);
+  }
+
   async function runTurn({ messages, convId, plan = null, onDelta, onReasoningDelta, chatOpts = {}, hasSentOutput = () => false }) {
     if (!messages.some((m0) => m0?.role === 'user')) {
       const err = new Error('messages 里没有 user 消息');
@@ -1249,11 +1361,11 @@ export function createPoolEngine(options = {}) {
       throw err;
     }
 
-    const key = convKey(messages, convId);
+    const key = convKey(messages, convId, { model: chatOpts?.model || '' });
     const freshSingle = isFreshSingleTurn(messages, convId);
-    let conv = freshSingle ? null : conversations.get(key);
+    let conv = freshSingle ? null : findMatchedConv(key, messages, convId);
     if (plan && conv && !conv.tip) {
-      conversations.delete(key);
+      removeConvEntry(key, conv);
       conv = null;
     }
 
@@ -1312,14 +1424,14 @@ export function createPoolEngine(options = {}) {
         } catch (err) {
           if (useConv && !hasSentOutput() && (err.status === 404 || err.status === 409)) {
             console.log(`[恢复] 会话 ${useConv.chatId} 失效 (HTTP ${err.status})，账号 ${acc.email} 自动新建会话重试...`);
-            conversations.delete(key);
+            removeConvEntry(key, useConv);
             r = await runFreshOnAcc(null);
           } else {
             throw err;
           }
         }
 
-        conversations.set(key, r.conv);
+        saveConvEntry(key, r.conv, messages, r.text, r.nativeCalls);
         usageSeenChars.set(key, promptChars);
         lastCfChallengeAt = null;
         lastCfChallengeMsg = null;
@@ -1354,7 +1466,7 @@ export function createPoolEngine(options = {}) {
             failedProxies.add(pickedProxy.key);
           }
           if (pool.length > 1) blockAccount(acc, e.retryAfter, '限速');
-          conversations.delete(key);
+          removeConvEntry(key, useConv);
           continue;
         }
         if (e.cfChallenged) {
@@ -1366,7 +1478,7 @@ export function createPoolEngine(options = {}) {
           if (cfRetries < 2 && (pool.length > 1 || hasAltProxy || cfRetries === 0)) {
             cfRetries++;
             console.log(`[CF 盾] ${acc.email} 遇到临时挑战，退避${hasAltProxy ? '并切换代理 IP ' : ''}重试 (${cfRetries}/2)...`);
-            conversations.delete(key);
+            removeConvEntry(key, useConv);
             if (tried.size >= pool.length) tried.clear();
             await new Promise((r) => setTimeout(r, 700 * cfRetries));
             continue;
@@ -1381,7 +1493,7 @@ export function createPoolEngine(options = {}) {
             acc.authFailed = true;
             blockAccount(acc, 3600, '鉴权失效');
           }
-          conversations.delete(key);
+          removeConvEntry(key, useConv);
           continue;
         }
         if (!e.cfChallenged && (e.transient || e.status <= 0 || e.status >= 500)) {
@@ -1391,7 +1503,7 @@ export function createPoolEngine(options = {}) {
             if (tried.size >= pool.length && proxyPool.totalCount() > failedProxies.size) tried.clear();
           }
           console.log(`[重试] 账号 ${acc.email} 上游异常 (${e.message})，切换下一账号...`);
-          conversations.delete(key);
+          removeConvEntry(key, useConv);
           continue;
         }
         throw e;
