@@ -123,27 +123,34 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         cookie_str = str(payload.get("sessionKey") or req_headers.get("cookie") or "")
         is_chat_stream = urlparse(url).path == "/api/chat"
+        reset_sess = bool(payload.get("resetSession"))
         ephemeral_sess = False
+        base_sess = _get_session(cookie_str, proxy, reset=reset_sess)
+        if not getattr(base_sess, "_warmed", False):
+            base_sess._warmed = True
+            if url.startswith("https://chat.mistral.ai") and urlparse(url).path != "/work":
+                try:
+                    warm_resp = base_sess.get(
+                        "https://chat.mistral.ai/work",
+                        headers={"cookie": cookie_str} if cookie_str else {},
+                        proxies=proxies,
+                        timeout=(6, 8),
+                        allow_redirects=False,
+                    )
+                    warm_resp.close()
+                except Exception:
+                    pass
         if is_chat_stream:
-            # 流式 /api/chat 使用独立会话，避免与后台 billing.budget 查额或并发请求共享 curl_cffi Session 造成断流
+            # 流式 /api/chat 使用独立会话，同时继承已预热会话的 Cloudflare Cookie（如 __cf_bm）与同一 Chrome 指纹
             sess = _create_fresh_session()
             ephemeral_sess = True
+            try:
+                for ck_k, ck_v in base_sess.cookies.items():
+                    sess.cookies.set(ck_k, ck_v)
+            except Exception:
+                pass
         else:
-            sess = _get_session(cookie_str, proxy, reset=bool(payload.get("resetSession")))
-            if not getattr(sess, "_warmed", False):
-                sess._warmed = True
-                if url.startswith("https://chat.mistral.ai") and urlparse(url).path != "/work":
-                    try:
-                        warm_resp = sess.get(
-                            "https://chat.mistral.ai/work",
-                            headers={"cookie": cookie_str} if cookie_str else {},
-                            proxies=proxies,
-                            timeout=(6, 8),
-                            allow_redirects=False,
-                        )
-                        warm_resp.close()
-                    except Exception:
-                        pass
+            sess = base_sess
         up_resp = None
         headers_sent = False
         try:
