@@ -29,6 +29,28 @@ const SANDBOX_REFUSAL_RE = /(?:Vibe\s*沙盒|(?:隔离)?沙箱|\/home\/user\b|ca
 
 const NATIVE_FAIL_RESULT_RE = /(?:not found|no such file|does not exist|unavailable|not available|permission denied|cannot access|invalid path|cannot open|path resolution|\/home\/user|不存在|不可用|解析失败|无权限)/i;
 
+const DANGLING_ACTION_HINT_RE = /(?:重试|盘点|生成|执行|运行|查看|读取|修改|写入|创建|检查|搜索|排查|测试|验证|替换|修复|更新|拉取|安装|编译|补|继续|下一步|接下来|现在|先看|先查|先核对|让我|我先|Let me|I'll|I will|Now I|Next,|Running|Checking|Creating|Writing|Updating|Fixing|Retrying|Applying)/i;
+
+/** 检测模型只输出了“即将执行工具”的预告句（如以冒号 `：` / `:` 结尾）却漏发 ```tool_calls 块 */
+export function isDanglingToolIntent(text) {
+  const s = String(text || '').trim();
+  if (!s || s.includes('```')) return false;
+  if (/[？?]$/.test(s)) return false;
+  const lastLine = s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop() || '';
+  if (!lastLine) return false;
+  // 强信号：以中/英文冒号结尾，且不含 markdown 列表续行（典型“预告下一步操作后漏发 tool_calls”）
+  if (/[:：]$/.test(lastLine)) {
+    if (s.length <= 800 && (s.length <= 240 || DANGLING_ACTION_HINT_RE.test(lastLine))) {
+      return true;
+    }
+  }
+  // 次强信号：短预告句以省略号结尾且明确表示马上动手
+  if (s.length <= 220 && /(?:\.\.\.|…)$/.test(lastLine) && DANGLING_ACTION_HINT_RE.test(lastLine)) {
+    return true;
+  }
+  return false;
+}
+
 export function hasFailedNativeCall(nativeCalls) {
   if (!Array.isArray(nativeCalls) || !nativeCalls.length) return false;
   return nativeCalls.some((nc) => {
@@ -1506,6 +1528,19 @@ export async function liveSendWithNudge(cookie, conv, liveText, m, opts = {}) {
     r = await sendPlanTurn(
       cookie, conv,
       'My assistant UI has not received a ```tool_calls JSON block yet, so nothing has been run on my machine. Please output ONLY a ```tool_calls JSON block describing the step you want me to run and I will paste back [tool_result].',
+      m, chatOpts,
+    );
+    return r;
+  }
+
+  if (hasSpec && !nativeCalls.length && !hasCallsBlock && isDanglingToolIntent(text)) {
+    m && (m.ttftAt = 0);
+    const toolHint = Array.isArray(declaredToolNames) && declaredToolNames.length
+      ? ` Available client actions: ${declaredToolNames.slice(0, 10).join(', ')}.`
+      : '';
+    r = await sendPlanTurn(
+      cookie, conv,
+      `You announced the next step without outputting a \`\`\`tool_calls JSON block, so my local assistant could not run anything and paused.${toolHint} Do NOT repeat the explanation — output ONLY a valid \`\`\`tool_calls JSON block right now to perform that step.`,
       m, chatOpts,
     );
   }
