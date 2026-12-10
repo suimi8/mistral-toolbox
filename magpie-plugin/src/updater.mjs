@@ -2,10 +2,11 @@
  * updater.mjs — 插件在线检查更新与一键升级模块（零外部依赖，兼容 Node >=18 与 Bun）
  */
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inflateRawSync } from 'node:zlib';
 
 export const DEFAULT_GITHUB_REPO = 'suimi8/mistral-toolbox';
 const DEFAULT_PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -128,19 +129,113 @@ function findExtractedPluginRoot(extractDir) {
   return null;
 }
 
-function extractArchive(zipPath, destDir) {
+function runExtractCmd(cmd, args) {
   return new Promise((resolvePromise, rejectPromise) => {
-    const cmd = process.platform === 'win32' ? 'C:\\Windows\\System32\\tar.exe' : 'tar';
-    const args = ['-xf', zipPath, '-C', destDir];
     const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let err = '';
     child.stderr.on('data', (c) => { err += c.toString('utf8'); });
     child.once('error', rejectPromise);
     child.once('exit', (code) => {
       if (code === 0) resolvePromise();
-      else rejectPromise(new Error(`解压更新包失败 (code=${code}): ${err.slice(0, 200)}`));
+      else rejectPromise(new Error(`${cmd} 退出码 ${code}: ${err.slice(0, 200)}`));
     });
   });
+}
+
+/** 零外部依赖纯 Node.js ZIP 解压（支持 Store/Deflate，兼容最小化 Linux/Alpine 容器） */
+export function extractZipPureNode(zipPath, destDir) {
+  const buf = readFileSync(zipPath);
+  const rootDest = resolve(destDir);
+  mkdirSync(rootDest, { recursive: true });
+
+  // 查找 End of Central Directory (PK\x05\x06)
+  let eocd = -1;
+  const minPos = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minPos; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('无效 ZIP 文件（缺少 EOCD 标记）');
+
+  const totalEntries = buf.readUInt16LE(eocd + 10);
+  let cdOff = buf.readUInt32LE(eocd + 16);
+
+  for (let idx = 0; idx < totalEntries; idx++) {
+    if (cdOff + 46 > buf.length || buf.readUInt32LE(cdOff) !== 0x02014b50) {
+      throw new Error('无效 ZIP 中央目录结构');
+    }
+    const method = buf.readUInt16LE(cdOff + 10);
+    const compSize = buf.readUInt32LE(cdOff + 20);
+    const nameLen = buf.readUInt16LE(cdOff + 28);
+    const extraLen = buf.readUInt16LE(cdOff + 30);
+    const commentLen = buf.readUInt16LE(cdOff + 32);
+    const localOff = buf.readUInt32LE(cdOff + 42);
+    const entryName = buf.toString('utf8', cdOff + 46, cdOff + 46 + nameLen);
+    cdOff += 46 + nameLen + extraLen + commentLen;
+
+    const cleanRel = entryName.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.includes('..')) continue;
+    const outPath = resolve(rootDest, cleanRel);
+    if (!outPath.startsWith(rootDest)) continue;
+
+    if (cleanRel.endsWith('/')) {
+      mkdirSync(outPath, { recursive: true });
+      continue;
+    }
+
+    if (localOff + 30 > buf.length || buf.readUInt32LE(localOff) !== 0x04034b50) {
+      throw new Error(`无效 ZIP 本地文件头: ${entryName}`);
+    }
+    const lfNameLen = buf.readUInt16LE(localOff + 26);
+    const lfExtraLen = buf.readUInt16LE(localOff + 28);
+    const dataStart = localOff + 30 + lfNameLen + lfExtraLen;
+    const rawData = buf.subarray(dataStart, dataStart + compSize);
+
+    let fileData;
+    if (method === 0) {
+      fileData = rawData;
+    } else if (method === 8) {
+      fileData = inflateRawSync(rawData);
+    } else {
+      throw new Error(`不支持的 ZIP 压缩算法: ${method} (${entryName})`);
+    }
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, fileData);
+  }
+}
+
+async function extractArchive(zipPath, destDir) {
+  if (process.platform === 'win32') {
+    try {
+      await runExtractCmd('C:\\Windows\\System32\\tar.exe', ['-xf', zipPath, '-C', destDir]);
+      return;
+    } catch {
+      extractZipPureNode(zipPath, destDir);
+      return;
+    }
+  }
+  // Linux / macOS: 优先 unzip -> python3 -m zipfile -> 纯 Node.js 内置 ZIP 解压（彻底规避 GNU/BusyBox tar 不支持 zip 的 invalid tar magic）
+  const candidates = [
+    ['unzip', ['-o', '-q', zipPath, '-d', destDir]],
+    ['python3', ['-m', 'zipfile', '-e', zipPath, destDir]],
+    ['python', ['-m', 'zipfile', '-e', zipPath, destDir]],
+  ];
+  let lastErr = null;
+  for (const [cmd, args] of candidates) {
+    try {
+      await runExtractCmd(cmd, args);
+      return;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  try {
+    extractZipPureNode(zipPath, destDir);
+  } catch (e) {
+    throw new Error(`解压更新包失败: ${e.message}${lastErr ? ` (${lastErr.message})` : ''}`);
+  }
 }
 
 export async function applyPluginUpdate({
